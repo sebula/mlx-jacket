@@ -928,7 +928,7 @@ def _compile(fun, inputs=None, outputs=None, shapeless=False):
             return out
         return fun(*args, **kwargs)
 
-    f._jacket_compiled = True
+    f._jacket_compiled = "shapeless" if shapeless else True
     return f
 
 

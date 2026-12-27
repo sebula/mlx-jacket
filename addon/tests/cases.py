@@ -90,11 +90,12 @@ def f():
     finally: del mlx_jacket._card.wire.send
     assert sum(n) <= 2, n; return True
 check("six layers, one trip", f)
-class Local(nn.Module):
-    def __init__(s): super().__init__(); s.l = nn.Linear(8, 8); s.f = lambda x: x + 1
+import threading, warnings
+class Local(nn.Module):  # a lock can't be sent
+    def __init__(s): super().__init__(); s.l = nn.Linear(8, 8); s.f = lambda x: x + 1; s.lock = threading.Lock()
     def __call__(s, x): return s.f(s.l(x))
 def f():
-    h = nn.Module(); h.layers = [Local() for _ in range(4)]; import warnings
+    h = nn.Module(); h.layers = [Local() for _ in range(4)]
     with warnings.catch_warnings(record=True) as w: warnings.simplefilter("always"); n = place(h, 4)
     x = mx.ones((1, 8)); mx.eval([l(x) for l in h.layers]); return n == (0, 4) and len(w) == 1
 check("a layer that can't be sent stays", f)

@@ -1,6 +1,8 @@
 """Objects between the two programs: pickled, with the arrays beside them in shared memory. Both sides use this file, each with its own MLX."""
 
+import importlib.util
 import io
+import os
 import pickle
 import socket
 import struct
@@ -12,6 +14,11 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 
+
+# by one name in both programs: pickle says where its functions are
+_spec = importlib.util.spec_from_file_location("mlx_jacket_own", os.path.join(os.path.dirname(__file__), "own.py"))
+own = sys.modules["mlx_jacket_own"] = importlib.util.module_from_spec(_spec)
+_spec.loader.exec_module(own)
 
 
 class _Memory(shared_memory.SharedMemory):
@@ -72,9 +79,16 @@ class _Pickler(pickle.Pickler):
             return "d", _dtype(o)
         if "_jacket" in getattr(o, "__dict__", ()) and isinstance(o, nn.Module):
             return "m", o.__dict__["_jacket"]["key"]  # it is on the card already
-        if type(o).__name__.endswith("gc_func") and type(o) is not types.FunctionType or getattr(o, "_jacket_compiled", False) is True:
+        if (k := own.known(o)) is not None:
+            return "c", k
+        if getattr(o, "__module__", None) == "__main__" and type(o) is types.FunctionType:
+            return None  # reducer_override
+        if type(o).__name__.endswith("gc_func") and type(o) is not types.FunctionType or getattr(o, "_jacket_compiled", False) in (True, "shapeless"):
             return ("f", *_name(o))
         return None
+
+    def reducer_override(self, o):
+        return own.reduce(o)
 
 
 class _Unpickler(pickle.Unpickler):
@@ -89,6 +103,8 @@ class _Unpickler(pickle.Unpickler):
             return getattr(mx, p[1])
         if p[0] == "m":
             return modules[p[1]]
+        if p[0] == "c":
+            return own.find(p[1])
         __import__(p[1])
         return getattr(sys.modules[p[1]], p[2])
 

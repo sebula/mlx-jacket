@@ -23,6 +23,9 @@ def kernels():
         yield f"qmm_naive_tn_aligned_{d}_m{m}_b{b}_g{g}_affine", "qmm_naive", f"mlx::core::cu::qmm_naive_kernel<{g}, true, false, true, {x}, {q}, {x}, {tile(m, 128, g)}>"
         yield f"qmm_naive_runs_aligned_{d}_m{m}_b{b}_g{g}", "qmm_naive", f"mlx::core::cu::qmm_naive_runs_kernel<{g}, false, true, {x}, {q}, {x}, {tile(m, 128, g)}>"
 
+    for (b, q), m in itertools.product(BITS.items(), (16, 32, 64)):  # rows in 32 bits, as sound models have them
+        yield f"qmm_naive_tn_aligned_float32_m{m}_b{b}_g64_affine", "qmm_naive", f"mlx::core::cu::qmm_naive_kernel<64, true, false, true, float, {q}, float, {tile(m, 64, 64)}>"
+
 
 def one(lib, gen, key, kind, name, out):
     import ctypes

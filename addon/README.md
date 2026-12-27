@@ -45,7 +45,8 @@ anyway can be slower with a card. At the first use of a model some of the card's
 - **No training on the card**: `nn.value_and_grad` takes the model back to the Mac.
 - **Change a model before it's on the card.** For `nn.quantize` or LoRA after loading, call `mlx_jacket.recall(model)` first. A layer replaced or a setting changed later
   is noticed. Not noticed: numbers written into a weight's own array (`w[...] = x`) outside `load_weights`.
-- **Layers defined in the script itself** (`__main__`) can't be sent and stay on the Mac, with a warning. Put them in a module.
+- **Layers written in the script or notebook itself** are sent with the names they use. A variable of the script that changes later isn't noticed; a layer that changes one stays on
+  the Mac, with a warning. With `mx.compile` on a function of the script, import `mlx_jacket` before that line.
 - **`mx.compile` around layers on the card**: the function runs as written, not compiled. With `inputs` or `outputs` it is a clear error.
 - **After an error on the card** the call gets the error and the card's program ends. Load the model again; it gets a new program.
 - The caller's own list of weights keeps the card's share in the Mac's memory while loading.
@@ -62,6 +63,6 @@ anyway can be slower with a card. At the first use of a model some of the card's
 
 ## Tests
 
-`tests/run.sh cases.py`; `tests/run.sh llm.py LAYERS|all [dim layers]` (0 first: the Mac alone, to compare with); `failure.py`; `full.py` (a full card).
+`tests/run.sh cases.py`; `tests/run.sh llm.py LAYERS|all [dim layers]` (0 first: the Mac alone, to compare with); `own.py` (layers of the script itself); `failure.py`; `full.py` (a full card).
 
 MIT licence.

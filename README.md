@@ -13,11 +13,10 @@ There is no release yet. What works and what doesn't, as of 2026-12-27:
 
 - **Works on the card** (Python 3.13, an M1 Max with 32 GB and an RTX 5060 with 8 GB): language models with mlx-lm, picture models with mflux and a music model,
   with part of the layers on the card and the rest on the Mac's GPU.
-- **More memory, not always more speed.** With this small card, Qwen3.6-35B (5-bit) used 17.6 GB of the Mac's memory instead of 24.0, and wrote 32-37 tokens/s
-  against 34-41 on the Mac alone (31-34 against 56 in one short run). Small models that fit the Mac anyway can be slower with a card.
-- **Packages build for Python 3.11 to 3.15.** All five pass MLX's own Python tests on the Mac's GPU, except `test_hfft`, which the official MLX misses by the same
-  rounding on that Mac. On the card only 3.13 has been tested.
-- **The first use is slow**: kernels are compiled then (49 s for a small model) and kept.
+- **More memory, not always more speed.** With this small card, Qwen3.6-35B (5-bit) used 17.6 GB of the Mac's memory instead of 24.0, and wrote 43-44 tokens/s
+  against 45 on the Mac alone (200 tokens; 31-37 against 34-56 in earlier runs with a busier Mac). Small models that fit the Mac anyway can be slower with a card.
+- **Python 3.11 to 3.15**, each tested on the card. On the Mac's GPU all five pass MLX's own Python tests, except `test_hfft`, which the official MLX misses by the same rounding on that Mac.
+- **The first use takes a few seconds longer**: small kernels are compiled then and kept. The large ones come with the package (a small 4-bit model writes its first word after 5 s, 49 before that).
 - **Kernels for RTX 30, 40 and 50 cards** are built in. Only an RTX 50 card has run them so far: reports from RTX 30 and 40 cards are welcome.
 - **No training on the card**; more limits are in [addon/README.md](addon/README.md).
 
@@ -39,6 +38,7 @@ There is no release yet. What works and what doesn't, as of 2026-12-27:
   while it waits longer than 0.1 s and lets go of all that waits, with the error. Test: `card/failure.py` (each case a process of its own).
 - `card/place.py` (`mlx.nn.place`): the layer split. Loading a model's weights fills the card first; what doesn't fit stays on the Mac's GPU.
   `MLX_CARD_LAYERS` limits the layers on the card (0: none), `MLX_CARD_RESERVE` is the GB kept free there for the work itself
+- `card/jit_kernels.h`: how run-time kernels start fast; `ready.py PACKAGE OUT` makes the ready-made ones for RTX 30, 40 and 50 (no card needed), `pack.sh` puts them in
 - The add-on as an installable package: `pack.sh PACKAGE OUT` (no links, no build folders, licences in, every library it asks for checked), then
   `wheel.py OUT DIST`. One Python version per wheel (the `core` file's); `core.py METAL_BUILD PYTHON OUT` builds that file for another Python in seconds, and
   `pack.sh PACKAGE OUT CORE` packs it. It needs no toolkit: kernels made at run time use the headers that NVIDIA's
