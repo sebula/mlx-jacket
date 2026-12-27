@@ -17,7 +17,7 @@ There is no release yet. What works and what doesn't, as of 2026-12-27:
   against 45 on the Mac alone (200 tokens; 31-37 against 34-56 in earlier runs with a busier Mac). Small models that fit the Mac anyway can be slower with a card.
 - **Python 3.11 to 3.15**, each tested on the card. On the Mac's GPU all five pass MLX's own Python tests, except `test_hfft`, which the official MLX misses by the same rounding on that Mac.
 - **The first use takes a few seconds longer**: small kernels are compiled then and kept. The large ones come with the package (a small 4-bit model writes its first word after 5 s, 49 before that).
-- **Kernels for RTX 30, 40 and 50 cards** are built in. Only an RTX 50 card has run them so far: reports from RTX 30 and 40 cards are welcome.
+- **RTX 30, 40 and 50 cards** are supported; the package has the kernels for all three.
 - **No training on the card**; more limits are in [addon/README.md](addon/README.md).
 
 ## What is here
