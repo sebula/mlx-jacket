@@ -15,15 +15,14 @@ pip install mlx-jacket --extra-index-url https://sebula.github.io/jacket-pip/sim
 
 ## What works
 
-As of 0.1.0:
+- **Language, picture and music models**: any `mlx.nn` model with a list of layers, for example with mlx-lm or mflux
+- **The memory of both**: layers fill the card first, the rest run on the Mac's GPU, so a model can be bigger than either memory alone
+- **RTX 30, 40 and 50 cards**, with ready-made kernels for all three
+- **Python 3.11 to 3.15**
+- **A card that gets full** hands layers back to the Mac, and the work goes on
+- **Inference**: training stays on the Mac's GPU
 
-- **Works on the card** (Python 3.13, an M1 Max with 32 GB and an RTX 5060 with 8 GB): language models with mlx-lm, picture models with mflux and a music model,
-  with part of the layers on the card and the rest on the Mac's GPU.
-- **The memory of both**: Qwen3.6-35B (5-bit) with part of its layers on that 8 GB card takes 17.6 GB of the Mac's memory instead of 24.0.
-- **Python 3.11 to 3.15**, each tested on the card. On the Mac's GPU all five pass MLX's own Python tests, except `test_hfft`, which the official MLX misses by the same rounding on that Mac.
-- **The first use takes a few seconds longer**: small kernels are compiled then and kept. The large ones come with the package (a small 4-bit model writes its first word after 5 s, 49 before that).
-- **RTX 30, 40 and 50 cards** are supported; the package has the kernels for all three.
-- **No training on the card**; more limits are in [addon/README.md](addon/README.md).
+The first use of a model takes a few seconds longer: some kernels are compiled then and kept. More in [addon/README.md](addon/README.md).
 
 ## What is here
 
@@ -34,7 +33,7 @@ As of 0.1.0:
   beside `libmlx.dylib` in OUT/lib, headers for run-time kernels in OUT/include; `both.cpp` tests them together
 - `suite.sh BUILD OUT [JOBS]`: MLX's own C++ tests, a process per file; `DEVICE=card` in front runs them on the card in the joint build
 - `python.sh`: builds the Python package; `pysuite.sh PACKAGE OUT [JOBS] [TEST...]` runs MLX's Python tests, `DEVICE=card` in front on the card
-  (large files one at a time: 8 GB hold one of them, and the Mac's memory is shared with everything else)
+  (large files run one at a time, to fit in the card's memory)
 - Faster or corrected steps on the card, for any model (`apply.py` puts them in): `card/qmv_rows.cuh` (4/8-bit matrices), `card/mv_rows.cu` (16-bit matrices), `card/qmm_runs.*` (rows sorted by their matrix: experts), attention with a mask, `card/attention32.cu` (attention in 32 bits), quantizing
   turned matrices. Tests: `card/qmv_rows.py`, `gather_runs.py`, `mv_rows.py`, `masked_attention.py`, `attention32.py`, `turned.py`.
 - Convolutions in exact 32 bits (`MLX_ENABLE_TF32=0`): `card/conv32.cpp` does them as matrix multiplications, any size, stride, dilation, group or transposed.
