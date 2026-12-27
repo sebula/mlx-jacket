@@ -18,7 +18,7 @@ There is no release yet. What works and what doesn't, as of 2026-12-27:
 - **Packages build for Python 3.11 to 3.15.** All five pass MLX's own Python tests on the Mac's GPU, except `test_hfft`, which the official MLX misses by the same
   rounding on that Mac. On the card only 3.13 has been tested.
 - **The first use is slow**: kernels are compiled then (49 s for a small model) and kept.
-- **Only tested with an RTX 50 card.** The kernels are built for that generation.
+- **Kernels for RTX 30, 40 and 50 cards** are built in. Only an RTX 50 card has run them so far: reports from RTX 30 and 40 cards are welcome.
 - **No training on the card**; more limits are in [addon/README.md](addon/README.md).
 
 ## What is here
