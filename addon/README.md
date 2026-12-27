@@ -28,8 +28,7 @@ model, tokenizer = load("mlx-community/Qwen3-4B-4bit")
 It isn't tied to certain models: any `mlx.nn` model with a list of layers works, also picture and music models. Without Jacket, or without a card, the
 model stays on the Mac's GPU and a warning says so.
 
-**What to expect.** More room, not always more speed: layers on the card run at the card's speed, and each word crosses the cable. A small model that fits your Mac
-anyway can be slower with a card. At the first use of a model some of the card's kernels are compiled; they are kept in `~/Library/Caches/mlx-jacket`.
+At the first use of a model some of the card's kernels are compiled; they are kept in `~/Library/Caches/mlx-jacket`.
 
 ## Settings
 

@@ -13,8 +13,7 @@ There is no release yet. What works and what doesn't, as of 2026-12-27:
 
 - **Works on the card** (Python 3.13, an M1 Max with 32 GB and an RTX 5060 with 8 GB): language models with mlx-lm, picture models with mflux and a music model,
   with part of the layers on the card and the rest on the Mac's GPU.
-- **More memory, not always more speed.** With this small card, Qwen3.6-35B (5-bit) used 17.6 GB of the Mac's memory instead of 24.0, and wrote 43-44 tokens/s
-  against 45 on the Mac alone (200 tokens; 31-37 against 34-56 in earlier runs with a busier Mac). Small models that fit the Mac anyway can be slower with a card.
+- **The memory of both**: Qwen3.6-35B (5-bit) with part of its layers on that 8 GB card takes 17.6 GB of the Mac's memory instead of 24.0.
 - **Python 3.11 to 3.15**, each tested on the card. On the Mac's GPU all five pass MLX's own Python tests, except `test_hfft`, which the official MLX misses by the same rounding on that Mac.
 - **The first use takes a few seconds longer**: small kernels are compiled then and kept. The large ones come with the package (a small 4-bit model writes its first word after 5 s, 49 before that).
 - **RTX 30, 40 and 50 cards** are supported; the package has the kernels for all three.
