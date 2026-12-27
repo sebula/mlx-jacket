@@ -20,6 +20,8 @@ b = open(f, "rb").read(); open(f, "wb").write(b.replace(w, b"/mlx".ljust(len(w),
 P
   codesign -f -s - "$f" 2>/dev/null
 done
+# ready-made kernels (ready.py), the ones that this list and these sources give
+K=${KERNELS:-$S/work/kernels}; python3 "$S/ready.py" --check "$P" "$K" "$O/card/mlx/kernels"
 mkdir "$O/licenses"; cp "$S/LICENSE" "$O/licenses/mlx_jacket.txt"; cp "$S/work/src/LICENSE" "$O/licenses/mlx.txt"; cp "$S/work/src/ACKNOWLEDGMENTS.md" "$O/licenses/mlx-acknowledgments.md"
 cp "$S/card/licenses/cccl.txt" "$O/licenses/"  # its download has none
 for d in cudnn cutlass fmt gguflib json nanobind nvtx3; do f=$(ls "$S/work/deps/$d-src"/LICENSE* | head -1); cp "$f" "$O/licenses/$d.txt"; done

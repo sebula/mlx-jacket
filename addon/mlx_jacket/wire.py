@@ -6,11 +6,33 @@ import socket
 import struct
 import sys
 import types
-from multiprocessing import shared_memory
+from multiprocessing import resource_tracker, shared_memory
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+
+
+
+class _Memory(shared_memory.SharedMemory):
+    """Shared memory that only we look after. Python watches it too, and would remove it when one of the two programs ends; it can be told
+    not to from 3.13 on (``track``)."""
+
+    if sys.version_info >= (3, 13):
+
+        def __init__(self, name=None, create=False, size=0):
+            super().__init__(name, create, size, track=False)
+
+    else:
+
+        def __init__(self, name=None, create=False, size=0):
+            super().__init__(name, create, size)
+            resource_tracker.unregister(self._name, "shared_memory")
+
+        def unlink(self):
+            resource_tracker.register(self._name, "shared_memory")  # it takes it off its list again
+            super().unlink()
+
 
 _names = {}
 modules = {}  # the card's: key -> module
@@ -102,7 +124,7 @@ class Wire:
             if self.out:
                 self.out.close()
                 self.out.unlink()
-            self.out = shared_memory.SharedMemory(create=True, size=max(at, 1 << 24), track=False)
+            self.out = _Memory(create=True, size=max(at, 1 << 24))
         o = 0
         for v in flat:
             np.frombuffer(self.out.buf, np.uint8, v.size, o)[:] = np.array(v, copy=False)
@@ -125,7 +147,7 @@ class Wire:
         if name and (self.into is None or self.into.name != name):
             if self.into:
                 self.into.close()
-            self.into = shared_memory.SharedMemory(name, track=False)
+            self.into = _Memory(name)
         arrays = []
         for d, shape, o in spec:
             t = getattr(mx, d)

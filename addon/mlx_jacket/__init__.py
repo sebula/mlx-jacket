@@ -189,6 +189,20 @@ class _Pending:
         return getattr(self._get(), name)
 
 
+def _refs(ref):
+    b = ref()
+    return sys.getrefcount(b)
+
+
+def _refs_alone():
+    """What _refs gives when only its caller has the object: Python 3.14 counts otherwise than 3.13."""
+    b = _Result(None)
+    return _refs(weakref.ref(b))
+
+
+_refs_alone = _refs_alone()
+
+
 def _forward(name):
     def f(self, *args):
         return getattr(self._get(), name)(*(a._get() if isinstance(a, _Pending) else a for a in args))
@@ -400,7 +414,7 @@ def _out(o, used):
 
 def _run():
     global _pending, _before
-    if _before and (b := _before()) is not None and b._value is None and sys.getrefcount(b) > 2:
+    if _before and (b := _before()) is not None and b._value is None and _refs(_before) > _refs_alone:
         b._get()
     asked = [(i, p) for i, c in enumerate(_queue) if c[3] and (p := c[3]()) is not None and i < len(_queue) - 1]
     kept = [(i, p) for i, p in asked if i != len(_queue) - 2]

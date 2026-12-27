@@ -1199,6 +1199,212 @@ sub(jm, """      path = home ? std::filesystem::path(home) : default_cuda_toolki
       }
       path = home ? std::filesystem::path(home) : default_cuda_toolkit_path();
 """)
+# Run-time kernels: ready-made ones, one parsed header for the small ones, and only the variant that is needed (card/jit_kernels.h)
+if not (t := cuda / "jit_kernels.h").exists() or t.read_text() != (here / "card/jit_kernels.h").read_text(): shutil.copyfile(here / "card/jit_kernels.h", t)
+sub(jm, "#include <fstream>\n#include <shared_mutex>\n", "#include <fstream>\n#include <regex>\n#include <shared_mutex>\n#include <sstream>\n\n#include <compression.h>\n#include <signal.h>\n#include <unistd.h>\n")
+sub(jm, """void compile(
+    Device& device,
+    const std::string& module_name,
+""", """#include "mlx/backend/cuda/jit_kernels.h"
+
+void compile_once(
+    int cc_major,
+    int cc_minor,
+    const std::string& header_dir,
+    const std::string& module_name,
+""")
+sub(jm, """  bool use_sass = compiler_supports_device_sass(device);
+  auto cc = device.compute_capability_major();
+""", """  bool use_sass = compiler_supports_device_sass(cc_major, cc_minor);
+  auto cc = cc_major;
+""")
+sub(jm, """      cc,
+      device.compute_capability_minor(),
+      arch_tag);
+  args.push_back(compute.c_str());
+""", """      cc,
+      cc_minor,
+      arch_tag);
+  args.push_back(compute.c_str());
+  std::string pch_dir = "--pch-dir=" + header_dir;
+  if (!header_dir.empty()) {
+    args.push_back("--pch");
+    args.push_back(pch_dir.c_str());
+  }
+""")
+sub(jm, """inline bool version_lower_equal(Device& device, int major, int minor) {
+  if (device.compute_capability_major() < major) {
+    return true;
+  } else if (device.compute_capability_major() == major) {
+    return device.compute_capability_minor() <= minor;
+""", """inline bool version_lower_equal(int cc_major, int cc_minor, int major, int minor) {
+  if (cc_major < major) {
+    return true;
+  } else if (cc_major == major) {
+    return cc_minor <= minor;
+""")
+sub(jm, "bool compiler_supports_device_sass(Device& device) {", "bool compiler_supports_device_sass(int cc_major, int cc_minor) {")
+sub(jm, "return version_lower_equal(device, ", "return version_lower_equal(cc_major, cc_minor, ", 4)
+sub(jm, """    CHECK_NVRTC_ERROR(nvrtcGetPTX(prog, ptx.data()));
+  }
+}
+
+} // namespace
+""", """    CHECK_NVRTC_ERROR(nvrtcGetPTX(prog, ptx.data()));
+  }
+}
+
+void compile(
+    int cc_major,
+    int cc_minor,
+    const std::string& module_name,
+    const std::string& source,
+    const std::vector<std::string>& kernel_names,
+    std::string& ptx,
+    std::vector<std::pair<std::string, std::string>>& ptx_kernels) {
+  if (can_share_header(source) && !shared_header_dir().empty()) {
+    try {
+      compile_once(
+          cc_major,
+          cc_minor,
+          shared_header_dir(),
+          "mlx",
+          with_shared_header(source),
+          kernel_names,
+          ptx,
+          ptx_kernels);
+      return;
+    } catch (const std::runtime_error&) { // then as it always was
+      ptx_kernels.clear();
+    }
+  }
+  compile_once(
+      cc_major, cc_minor, "", module_name, source, kernel_names, ptx, ptx_kernels);
+}
+
+} // namespace
+
+// For ready.py: compiles one kernel for a card that needn't be there, into a file as jit_kernels.h describes
+extern "C" __attribute__((visibility("default"))) int mlx_make_ready_kernel(
+    const char* kind, const char* name, int cc_major, int cc_minor, const char* out) {
+  try {
+    std::string source = std::string(kind) == "qmm_sm80" ? jit_source_qmm_sm80 : jit_source_qmm_naive;
+    std::string program;
+    std::vector<std::pair<std::string, std::string>> kernels;
+    compile(cc_major, cc_minor, "ready", source, {name}, program, kernels);
+    std::string packed(program.size() + 65536, '\\0');
+    packed.resize(compression_encode_buffer(
+        reinterpret_cast<uint8_t*>(packed.data()), packed.size(),
+        reinterpret_cast<const uint8_t*>(program.data()), program.size(), nullptr, COMPRESSION_LZMA));
+    if (packed.empty()) {
+      throw std::runtime_error("not packed");
+    }
+    std::ofstream file(out, std::ios::binary);
+    file << sources_checksum(source) << '\\t' << program.size() << '\\t' << name << '\\t' << kernels[0].second << '\\n' << packed;
+    file.close();
+    return file ? 0 : 1;
+  } catch (const std::exception& e) {
+    fprintf(stderr, "%s: %.2000s\\n", name, e.what());
+    return 1;
+  }
+}
+""")
+sub(jm, """  module_.reset(module);
+
+""", """  modules_.emplace_back(module);
+
+""")
+sub(jm, """      kernels_.clear();
+      module_.reset();
+      return false;
+""", """      modules_.pop_back();
+      return false;
+""")
+s = jm.read_text()
+if "::load_variant(" not in s:
+    a = s.index("JitModule::JitModule(\n"); b = s.index("std::pair<CUfunction, uint32_t> JitModule::get_kernel_and_dims(")
+    jm.write_text(s[:a] + """JitModule::JitModule(
+    Device& device,
+    const std::string& module_name,
+    const KernelBuilder& builder,
+    bool use_disk_cache)
+    : device_(device), name_(module_name), use_disk_cache_(use_disk_cache) {
+  bool precompiled;
+  std::tie(precompiled, source_, names_) = builder();
+  if (precompiled) {
+    std::vector<std::pair<std::string, std::string>> kernels;
+    for (auto& name : names_) {
+      kernels.emplace_back(name, name);
+    }
+    load(name_, source_, kernels, false);
+  }
+}
+
+// The kernel |names_[index]|: ready-made, from an earlier run, or compiled now
+void JitModule::load_variant(size_t index) {
+  const auto& name = names_[index];
+  auto key = names_.size() == 1 ? name_ : fmt::format("{}~{}", name_, index);
+  int major = device_.compute_capability_major();
+  int minor = device_.compute_capability_minor();
+  std::string ptx;
+  std::vector<std::pair<std::string, std::string>> ptx_kernels;
+  if (read_ready_kernel(major, minor, key, name, source_, ptx, ptx_kernels) &&
+      load(key, ptx, ptx_kernels, true)) {
+    return;
+  }
+  ptx_kernels.clear();
+  if (use_disk_cache_ &&
+      read_cached_ptx(ptx_cache_dir(), key, ptx, ptx_kernels) &&
+      ptx_kernels.size() == 1 && ptx_kernels[0].first == name &&
+      load(key, ptx, ptx_kernels, true)) {
+    return;
+  }
+  ptx_kernels.clear();
+  compile(major, minor, name_, source_, {name}, ptx, ptx_kernels);
+  load(key, ptx, ptx_kernels, false);
+  if (use_disk_cache_) {
+    write_cached_ptx(ptx_cache_dir(), key, ptx, ptx_kernels, source_);
+  }
+}
+
+""" + s[b:]); print("changed", jm)
+sub(jm, """  auto it = kernels_.find(kernel_name);
+  if (it == kernels_.end()) {
+    throw std::runtime_error(
+        fmt::format("There is no kernel named {}.", kernel_name));
+  }
+""", """  std::lock_guard lock(mutex_);
+  auto it = kernels_.find(kernel_name);
+  if (it == kernels_.end()) {
+    auto n = std::find(names_.begin(), names_.end(), kernel_name);
+    if (n == names_.end()) {
+      throw std::runtime_error(
+          fmt::format("There is no kernel named {}.", kernel_name));
+    }
+    load_variant(n - names_.begin());
+    it = kernels_.find(kernel_name);
+  }
+""")
+jh = cuda / "jit_module.h"
+sub(jh, "  CudaHandle<CUmodule, cuModuleUnload> module_;\n", """  void load_variant(size_t index);
+  Device& device_;
+  std::string name_, source_;
+  std::vector<std::string> names_;
+  bool use_disk_cache_;
+  std::mutex mutex_;
+  std::vector<CudaHandle<CUmodule, cuModuleUnload>> modules_;
+""")
+sub(jh, "#include <memory>\n", "#include <memory>\n#include <mutex>\n")
+sub(cuda / "CMakeLists.txt", "target_link_libraries(mlx PRIVATE CUDA::nvrtc CUDA::cuda_driver)\n",
+    "target_link_libraries(mlx PRIVATE CUDA::nvrtc CUDA::cuda_driver compression)\n")
+sub(jm, "// For ready.py: compiles one kernel", """// For ready.py: the checksum that a kernel of these sources has
+extern "C" __attribute__((visibility("default"))) const char* mlx_kernel_checksum(const char* kind) {
+  static thread_local std::string sum;
+  sum = sources_checksum(std::string(kind) == "qmm_sm80" ? jit_source_qmm_sm80 : jit_source_qmm_naive);
+  return sum.c_str();
+}
+
+// For ready.py: compiles one kernel""")
 # The Mac's kernels from another MLX's file (the add-on's package leaves out its own copy, 218 MB)
 sub(metal / "metal.cpp", 'std::string g_metallib_path;\n', 'std::string g_metallib_path = [] {\n  const char* p = std::getenv("MLX_METALLIB");\n  return std::string(p ? p : "");\n}();\n')
 sub(metal / "metal.cpp", "#include <memory>\n", "#include <cstdlib>\n#include <memory>\n")
