@@ -1,0 +1,157 @@
+"""Objects between the two programs: pickled, with the arrays beside them in shared memory. Both sides use this file, each with its own MLX."""
+
+import io
+import pickle
+import socket
+import struct
+import sys
+import types
+from multiprocessing import shared_memory
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+
+_names = {}
+modules = {}  # the card's: key -> module
+
+
+def _name(f):
+    """Where a function that pickle can't name (one that MLX compiled) is found."""
+    if id(f) not in _names:
+        for m in list(sys.modules.values()):
+            n = getattr(m, "__name__", "")
+            if n and n != "__main__":
+                for k, v in list(getattr(m, "__dict__", {}).items()):
+                    if v is f:
+                        _names[id(f)] = (f, n, k)
+                        return n, k
+        raise pickle.PicklingError(f"{f!r} has no name")
+    return _names[id(f)][1:]
+
+
+def _dtype(t):
+    n = str(t).split(".")[-1]
+    return "bool_" if n == "bool" else n
+
+
+class _Pickler(pickle.Pickler):
+    def __init__(self, file, arrays):
+        super().__init__(file, protocol=5)
+        self.arrays, self.seen = arrays, {}
+
+    def persistent_id(self, o):
+        if isinstance(o, mx.array):
+            if id(o) not in self.seen:
+                self.seen[id(o)] = len(self.arrays)
+                self.arrays.append(o)
+            return "a", self.seen[id(o)]
+        if isinstance(o, mx.Dtype):
+            return "d", _dtype(o)
+        if "_jacket" in getattr(o, "__dict__", ()) and isinstance(o, nn.Module):
+            return "m", o.__dict__["_jacket"]["key"]  # it is on the card already
+        if type(o).__name__.endswith("gc_func") and type(o) is not types.FunctionType or getattr(o, "_jacket_compiled", False) is True:
+            return ("f", *_name(o))
+        return None
+
+
+class _Unpickler(pickle.Unpickler):
+    def __init__(self, file, arrays):
+        super().__init__(file)
+        self.arrays = arrays
+
+    def persistent_load(self, p):
+        if p[0] == "a":
+            return self.arrays[p[1]]
+        if p[0] == "d":
+            return getattr(mx, p[1])
+        if p[0] == "m":
+            return modules[p[1]]
+        __import__(p[1])
+        return getattr(sys.modules[p[1]], p[2])
+
+
+def pack(o):
+    """(bytes, arrays): fails here, before anything is sent, for what can't be sent."""
+    arrays, f = [], io.BytesIO()
+    _Pickler(f, arrays).dump(o)
+    return f.getvalue(), arrays
+
+
+class Wire:
+    def __init__(self, sock):
+        self.sock = sock
+        self.out = self.into = None
+
+    def send(self, packed, also=(), evaluate=mx.eval, note=lambda: None):
+        """``also``: arrays to compute in the same go. ``note``: asked after that, for the other side's ``note``."""
+        data, arrays = packed
+        # small ones first, joined: reading each by itself out of the card's memory takes about 0.1 ms
+        small = [i for i, a in enumerate(arrays) if a.nbytes <= 1 << 16]
+        order = small + [i for i, a in enumerate(arrays) if a.nbytes > 1 << 16]
+        flat = [mx.contiguous(arrays[i].reshape(-1)).view(mx.uint8) for i in order if arrays[i].size]
+        n = sum(1 for i in small if arrays[i].size)
+        if n > 1:
+            flat[:n] = [mx.concatenate(flat[:n])]
+        evaluate(flat, *also)
+        spec, at = [None] * len(arrays), 0
+        for i in order:
+            spec[i] = _dtype(arrays[i].dtype), arrays[i].shape, at
+            at += arrays[i].nbytes
+        if at and (self.out is None or self.out.size < at):
+            if self.out:
+                self.out.close()
+                self.out.unlink()
+            self.out = shared_memory.SharedMemory(create=True, size=max(at, 1 << 24), track=False)
+        o = 0
+        for v in flat:
+            np.frombuffer(self.out.buf, np.uint8, v.size, o)[:] = np.array(v, copy=False)
+            o += v.size
+        head = pickle.dumps((self.out.name if at else None, spec, len(data), note()))
+        self.sock.sendall(struct.pack("<Q", len(head)) + head + data)
+
+    def _read(self, n):
+        b = bytearray(n)
+        v = memoryview(b)
+        while n:
+            if not (k := self.sock.recv_into(v[-n:])):
+                raise EOFError
+            n -= k
+        return b
+
+    def recv(self):
+        name, spec, n, self.note = pickle.loads(self._read(struct.unpack("<Q", self._read(8))[0]))
+        data = self._read(n)
+        if name and (self.into is None or self.into.name != name):
+            if self.into:
+                self.into.close()
+            self.into = shared_memory.SharedMemory(name, track=False)
+        arrays = []
+        for d, shape, o in spec:
+            t = getattr(mx, d)
+            k = int(np.prod(shape, dtype=np.int64)) * t.size
+            if k:
+                a = mx.array(np.frombuffer(self.into.buf, np.uint8, k, o)).view(t).reshape(shape)
+            else:
+                a = mx.zeros(shape, t)
+            arrays.append(a)
+        if self.into and self.into.size > 1 << 26:  # read, and it would stay as long as this program has it open
+            self.into.close()
+            self.into = None
+        return _Unpickler(io.BytesIO(bytes(data)), arrays).load()
+
+    def trim(self):
+        """Gives the memory of a big message back (the layers' weights)."""
+        if self.out and self.out.size > 1 << 26:
+            self.out.close()
+            self.out.unlink()
+            self.out = None
+
+    def close(self):
+        for m in (self.out, self.into):
+            if m:
+                m.close()
+        if self.out:
+            self.out.unlink()
+        self.out = self.into = None
+        self.sock.close()
