@@ -7,9 +7,15 @@ is in [addon/README.md](addon/README.md).
 This repository has the add-on and what builds its card side: MLX 0.33.0 compiled for CUDA with the [Jacket SDK](https://github.com/sebula/jacket-sdk).
 None of NVIDIA's proprietary files are in it.
 
-## Status: in development
+## Install
 
-There is no release yet. What works and what doesn't, as of 2026-12-27:
+```bash
+pip install mlx-jacket --extra-index-url https://sebula.github.io/jacket-pip/simple/
+```
+
+## What works
+
+As of 0.1.0:
 
 - **Works on the card** (Python 3.13, an M1 Max with 32 GB and an RTX 5060 with 8 GB): language models with mlx-lm, picture models with mflux and a music model,
   with part of the layers on the card and the rest on the Mac's GPU.

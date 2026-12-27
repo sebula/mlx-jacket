@@ -5,6 +5,12 @@ card as fit; the rest runs on the Mac's GPU as before. It works beside the offic
 
 You need an Apple silicon Mac with [Jacket](https://getjacket.app) and a card it runs (RTX 30, 40 or 50), Python 3.11 to 3.15 and MLX 0.33.
 
+## Install
+
+```bash
+pip install mlx-jacket --extra-index-url https://sebula.github.io/jacket-pip/simple/
+```
+
 ## Use
 
 Any program that loads an MLX model, without changing it:
