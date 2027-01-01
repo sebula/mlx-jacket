@@ -78,6 +78,8 @@ def reduce(o):
         cells = [_cell(o, n, c) for n, c in zip(o.__code__.co_freevars, o.__closure__ or ())]
         made = _key(o), marshal.dumps(o.__code__), o.__name__, len(cells), o.__module__
         return function, made, ({}, cells, o.__defaults__, o.__kwdefaults__, o.__qualname__, {}), None, None, function_filled
+    if isinstance(o, types.FunctionType) and vars(o).get("_jacket_compiled") and isinstance(getattr(o, "__wrapped__", None), types.MethodType):
+        return compiled, (_key(o), o.__wrapped__, o._jacket_compiled == "shapeless")  # a method of one object, often kept in it
     if isinstance(o, types.FunctionType) and _is_ours(o) and vars(o).get("_jacket_compiled"):
         return compiled, (_key(o), o.__wrapped__, o._jacket_compiled == "shapeless")
     if isinstance(o, types.FunctionType) and _is_ours(o):

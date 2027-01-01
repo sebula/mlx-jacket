@@ -28,6 +28,10 @@ def layers():
     def __call__(self, x, mask=None, cache=None, plus=0.0): return before(self, x, mask, cache) + plus
     llama.TransformerBlock.__call__ = __call__; llama.TransformerBlock.changed = True
 class Held: pass
+class Compiles(llama.TransformerBlock):
+    def __init__(self, args): super().__init__(args); self.fast = mx.compile(self.slow)
+    def slow(self, h): return h + self.mlp(self.post_attention_layernorm(h))
+    def __call__(self, x, mask=None, cache=None): return self.fast(x + self.self_attn(self.input_layernorm(x), mask, cache))
 ''')
 sys.path.insert(0, d); os.environ["PYTHONPATH"] = d + ":" + os.environ.get("PYTHONPATH", ""); import jacket_test_server as S
 def model():
@@ -56,6 +60,39 @@ check("a new cache made from the class of one on the card", f)
 def f():
     m = model(); S.layers(); x = mx.random.normal((1, 4, 128)); a = m.layers[0](x, plus=2.0); mx.eval(a); place(m, 3); run_there(S.layers); return near(m.layers[0](x, plus=2.0), a)
 check("layers that a program changed, there too", f)
+def f():
+    m = model(); a, _ = go(m); n = model()
+    for i, l in enumerate(n.model.layers): n.model.layers[i] = S.Compiles(m.args); n.model.layers[i].update(l.parameters())
+    place(n, 3); b, _ = go(n); ok = [on_card(l) for l in n.layers] == [True] * 3 + [False] * 2 and near(a, b); recall(n); return ok and near(a, go(n)[0])
+check("layers that keep a compiled method of their own", f)
+def f():
+    import importlib, mlx_lm.models
+    o = tempfile.mkdtemp(); os.mkdir(o + "/models"); e = __import__("pathlib").Path(llama.__file__).read_text() + "\nclass TransformerBlock(TransformerBlock):\n    def __call__(self, *a, **k): return super().__call__(*a, **k) * 2\n"
+    for n in ("olmo2", "only_here"):
+        with open(f"{o}/models/{n}.py", "w") as h: h.write(e)
+    mlx_lm.__path__.insert(0, o); mlx_lm.models.__path__.insert(0, o + "/models")
+    for n in ("olmo2", "only_here"):
+        L = importlib.import_module("mlx_lm.models." + n); assert L.__file__.startswith(o)
+        m = L.Model(L.ModelArgs.from_dict(dict(model_type="llama", hidden_size=128, num_hidden_layers=5, intermediate_size=256, num_attention_heads=4, num_key_value_heads=2, rms_norm_eps=1e-5, vocab_size=500)))
+        mx.eval(m.parameters()); a = m(q); mx.eval(a); place(m, 3); assert on_card(m.layers[0]) and near(a, m(q)), n
+    return True
+check("a program's own version of a library's model, in a folder it adds", f)
+def f():
+    import mlx.nn as nn
+    m = model(); one = nn.Linear(128, 128); mx.eval(one.parameters())
+    for l in m.layers: l.self_attn.also = l.self_attn.q_proj; l.input_layernorm.shared = one
+    a, _ = go(m); place(m, 3); ok = [on_card(l) for l in m.layers] == [True] * 3 + [False] * 2 and "weight" in one; b, _ = go(m); x = one(mx.ones((1, 128))); mx.eval(x); recall(m); return ok and near(a, b) and near(a, go(m)[0])
+check("a module under two names, and one that all layers share", f)
+def f():
+    import threading, mlx.nn as nn
+    class Fuses(llama.Model):
+        def load_weights(self, w, strict=True):
+            out = super().load_weights(w, strict); self.seen = [l.mlp.up_proj.weight.shape for l in self.model.layers]; return out
+    from mlx.utils import tree_flatten
+    m = model(); w = list(tree_flatten(m.parameters())); a, _ = go(m); n = Fuses(m.args); n.model.layers[1].lock = threading.Lock()
+    with warnings.catch_warnings(record=True) as said: warnings.simplefilter("always"); n.load_weights(w)
+    b, _ = go(n); return n.seen == [(256, 128)] * 5 and [on_card(l) for l in n.layers] == [True, False, True, True, True] and len(said) == 1 and near(a, b)
+check("a model that looks at its layers after loading, one of them with something that can't be sent", f)
 def f():
     a = room(); os.environ["MLX_CARD_LAYERS"] = "0"; b = room(); del os.environ["MLX_CARD_LAYERS"]; return a > 2**28 and b == 0
 check("how much fits", f)

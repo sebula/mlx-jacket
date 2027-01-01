@@ -359,6 +359,13 @@ def serve(w):
         for cls, name, m in methods:
             setattr(cls, name, m)
 
+    def paths(packages):
+        for name, path in packages:
+            try:
+                importlib.import_module(name).__path__[:] = path
+            except (ImportError, AttributeError, TypeError):
+                pass  # it isn't needed here, or its layers say so when they come
+
     def put(key, module):
         global clock
         mx.eval(module.parameters())
@@ -395,7 +402,7 @@ def serve(w):
             layers.pop(k, None)
             wholes.pop(k, None)
 
-    do = dict(run=run, whole=whole, info=info, fetch=fetch, ops=ops, new=new, also=also, run_here=run_here, nbytes=nbytes, look=lambda keys: look({k: states[k] for k in keys if k in states}), put=put, take=take, drop=drop, before=lambda: before, times=lambda: list(times), peak=lambda: mx.get_peak_memory())
+    do = dict(run=run, whole=whole, info=info, fetch=fetch, ops=ops, new=new, also=also, run_here=run_here, nbytes=nbytes, look=lambda keys: look({k: states[k] for k in keys if k in states}), put=put, paths=paths, take=take, drop=drop, before=lambda: before, times=lambda: list(times), peak=lambda: mx.get_peak_memory())
     while True:
         try:
             what, args = w.recv()

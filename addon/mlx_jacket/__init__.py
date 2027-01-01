@@ -9,9 +9,11 @@ itself (by default a fifth of it, at least 1 and at most 2). If the work needs m
 """
 
 import atexit
+import collections
 import copyreg
 import functools
 import gc
+import inspect
 import os
 import socket
 import subprocess
@@ -101,6 +103,7 @@ class _Card:
         self.ended = False
         self.layers, self.whole = {}, []  # weak references, those of layers by key
         self.drop = []  # what the Mac's side no longer has
+        self.paths = {}  # packages with folders of their own, see _tell_paths
         self.told, self.given = set(), set()  # classes that _tell looked at, and what it sent
         atexit.register(self.close)
 
@@ -680,7 +683,11 @@ def on_card(module):
 
 
 def _leaves(module):
+    seen = set()
     for m in module.modules():
+        if id(m) in seen:  # one module under two names
+            continue
+        seen.add(id(m))
         for k, v in list(m.items()):
             if isinstance(v, mx.array):
                 yield m, k, v
@@ -718,11 +725,31 @@ def _unread(arrays, files):
                 v[...] = fresh
 
 
-def _put(module, files):
+def _tell_paths():
+    """Folders that a program added to packages of others while it runs, with its own versions of their modules: the card's
+    program looks there as well."""
+    new = {}
+    for name, m in sorted(sys.modules.items()):
+        path = getattr(m, "__path__", None)
+        if not isinstance(path, list):
+            continue
+        above, _, last = name.rpartition(".")
+        known = getattr(sys.modules.get(above), "__path__", ()) if above else sys.path
+        if above in _card.paths or any(os.path.split(p)[0] not in known or os.path.basename(p) != last for p in path):
+            if _card.paths.get(name) != path:
+                new[name] = _card.paths[name] = list(path)
+    if new:
+        _card("paths", list(new.items()))  # a package before what is in it
+
+
+def _put(module, files, others=()):
+    """``others``: ids of modules that layers share. They keep what they have, a layer that stays needs it."""
+    _tell_paths()
     _card("put", key := _card.key(module), module)
     _unread([v for _, _, v in _leaves(module)], files)
     for m, k, _ in list(_leaves(module)):
-        del m[k]
+        if id(m) not in others:
+            del m[k]
     object.__setattr__(module, "_jacket", dict(key=key, card=_card, next=False, alone=True))
     module.__class__ = _layer_class(type(module))
     _card.layers[key] = weakref.ref(module)
@@ -881,6 +908,7 @@ def run_there(f):
     layers work. It is sent by its name, and its module is loaded there."""
     with _lock:
         _ready()
+        _tell_paths()
         _card("run_here", f)
 
 
@@ -901,7 +929,8 @@ def place(model, layers=None):
         warnings.warn(f"[mlx_jacket] No NVIDIA card, the model stays on the Mac's GPU. {_why(e)}")
         return 0, total
     room = _room(info)
-    count, files = 0, {}
+    count, files, stay = 0, {}, 0
+    seen = collections.Counter(id(m) for m in model.modules())
     try:
         for l, _ in lists:
             for m in l:
@@ -909,10 +938,15 @@ def place(model, layers=None):
                 if n > room or (layers is not None and count >= layers):
                     return count, total
                 try:
-                    _put(m, files)
-                except Exception as e:  # such a layer can't be sent: it stays
-                    warnings.warn(f"[mlx_jacket] {type(m).__name__} stays on the Mac's GPU. {e}")
-                    return count, total
+                    here = collections.Counter(id(c) for c in m.modules())
+                    _put(m, files, {i for i, n_here in here.items() if seen[i] > n_here})
+                except Exception as e:  # such a layer can't be sent, one with an open file for example: it stays
+                    if not stay:
+                        warnings.warn(f"[mlx_jacket] {type(m).__name__} stays on the Mac's GPU. {e}")
+                    stay += 1
+                    if stay > 3 and not count:  # they are all like that
+                        return count, total
+                    continue
                 mx.clear_cache()
                 room -= n
                 count += 1
@@ -947,11 +981,13 @@ def _taken_up(n):
     _loaded = max(0, _loaded - n)
 
 
-def _load_weights(self, *args, **kwargs):
+def _load_weights(self, *args, _jacket_load=_load, **kwargs):
+    if getattr(_loading, "on", False):  # part of a larger one
+        return _jacket_load(self, *args, **kwargs)
     recall(self)
     _loading.on = True
     try:
-        out = _load(self, *args, **kwargs)
+        out = _jacket_load(self, *args, **kwargs)
     finally:
         _loading.on = False
     _taken_up(sum(v.nbytes for _, _, v in _leaves(self)))
@@ -960,6 +996,33 @@ def _load_weights(self, *args, **kwargs):
 
 
 nn.Module.load_weights = _load_weights
+
+
+def _own_load(cls):
+    """A model with a load_weights of its own may go on with its layers after MLX's: they get their place after all of it."""
+    f = cls.__dict__.get("load_weights")
+    if inspect.isfunction(f) and f is not _load_weights and not hasattr(f, "_jacket_own"):
+        @functools.wraps(f)
+        def load_weights(self, *args, **kwargs):
+            return _load_weights(self, *args, _jacket_load=f, **kwargs)
+        load_weights._jacket_own = True
+        cls.load_weights = load_weights
+
+
+def _new_class(cls, **kwargs):
+    super(nn.Module, cls).__init_subclass__(**kwargs)
+    _own_load(cls)
+
+
+def _known(cls):
+    for c in cls.__subclasses__():
+        _own_load(c)
+        _known(c)
+
+
+assert "__init_subclass__" not in nn.Module.__dict__
+nn.Module.__init_subclass__ = classmethod(_new_class)
+_known(nn.Module)
 
 
 def _update_weights(self, parameters, *args, **kwargs):

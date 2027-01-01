@@ -81,7 +81,7 @@ class _Pickler(pickle.Pickler):
             return "m", o.__dict__["_jacket"]["key"]  # it is on the card already
         if (k := own.known(o)) is not None:
             return "c", k
-        if getattr(o, "__module__", None) == "__main__" and type(o) is types.FunctionType:
+        if type(o) is types.FunctionType and (o.__module__ == "__main__" or isinstance(getattr(o, "__wrapped__", None), types.MethodType)):
             return None  # reducer_override
         if type(o).__name__.endswith("gc_func") and type(o) is not types.FunctionType or getattr(o, "_jacket_compiled", False) in (True, "shapeless"):
             return ("f", *_name(o))
