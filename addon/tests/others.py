@@ -77,6 +77,28 @@ def f():
         mx.eval(m.parameters()); a = m(q); mx.eval(a); place(m, 3); assert on_card(m.layers[0]) and near(a, m(q)), n
     return True
 check("a program's own version of a library's model, in a folder it adds", f)
+open(d + "/jacket_test_kernels.py", "w").write('''
+import mlx.core as mx
+from mlx_lm.models import llama
+def twice(x):
+    k = mx.fast.metal_kernel(name="twice", input_names=["x"], output_names=["y"], source="y[thread_position_in_grid.x] = 2 * x[thread_position_in_grid.x];")
+    return k(inputs=[x], grid=(x.size, 1, 1), threadgroup=(32, 1, 1), output_shapes=[x.shape], output_dtypes=[x.dtype], stream=mx.gpu)[0]
+def either(x):
+    try: return twice(x)
+    except RuntimeError: return x * 2
+class Only(llama.TransformerBlock):
+    how = staticmethod(twice)
+    def __call__(self, x, mask=None, cache=None): r = self.self_attn(self.input_layernorm(x), mask, cache); return x + self.how(r)
+class Either(Only): how = staticmethod(either)
+''')
+def f():
+    import jacket_test_kernels as K; ok = True
+    for cls in (K.Either, K.Only, K.Either):
+        m = model()
+        for l in m.layers: l.__class__ = cls
+        a, _ = go(m); place(m, 3); b, _ = go(m); ok &= near(a, b) and sum(map(on_card, m.layers)) == 3
+    return ok
+check("a layer with a Metal kernel, with and without another way", f)
 class Parts(llama.TransformerBlock):
     def __call__(self, x, late=None, cache=None):
         if late is not None: x = x + late[0] * late[1]

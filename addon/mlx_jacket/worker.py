@@ -17,6 +17,30 @@ import numpy as np
 # Model code asks this before it takes a kernel written for Metal, often when it is loaded. This program works on the card.
 mx.metal.is_available = lambda: False
 
+
+class NoMetal(RuntimeError):
+    pass
+
+
+_metal_kernel = mx.fast.metal_kernel
+metal = False  # a layer here can't do without
+
+
+def metal_kernel(*args, **kwargs):
+    """Says no when it is called, as MLX does where there is only CUDA: programs then take their other way. It would run on
+    the Mac's GPU, in the middle of a layer: there and back for each of them."""
+    kernel = _metal_kernel(*args, **kwargs)
+
+    def call(*a, **k):
+        if not metal:
+            raise NoMetal("[metal_kernel] No Metal back-end.")
+        return kernel(*a, **k)
+
+    return call
+
+
+mx.fast.metal_kernel = metal_kernel
+
 s = importlib.util.spec_from_file_location("mlx_jacket_wire", os.path.join(os.path.dirname(__file__), "wire.py"))
 wire = importlib.util.module_from_spec(s)
 s.loader.exec_module(wire)
@@ -66,6 +90,7 @@ times = collections.deque(maxlen=50)  # the last runs: building the graph, runni
 before = None  # what the last call took
 
 
+tried = set()  # layers that have run here
 wanted = {}  # key of a state -> names of parts that the Mac has asked for
 
 
@@ -243,7 +268,7 @@ def look(used):
 
 def run(calls, keep, ops=()):
     """The answer, and the arrays to compute with it."""
-    global before, missing
+    global before, missing, metal
     missing = 0
     coming.clear()
     trip[:] = dict.fromkeys(k for c in calls for k in wholes.get(c[0], [c[0]]))
@@ -285,10 +310,17 @@ def run(calls, keep, ops=()):
         before = out
         ready(layer)
         args, kwargs = real(args), real(kwargs)
+        first = {} if metal or layer in tried else {k: copy.deepcopy(o) for k, o in used.items()}
         while True:
             try:
                 out = modules[layer](*args, **kwargs)
+                tried.add(layer)
                 break
+            except NoMetal:  # it has no other way
+                metal = True
+                for k, o in first.items():
+                    vars(used[k]).clear()
+                    vars(used[k]).update(vars(o))
             except RuntimeError as e:  # a layer that looks at its numbers itself. Once more only if it changed nothing
                 if not full(e) or used or not make_room(layer):
                     raise
@@ -398,6 +430,7 @@ def serve(w):
             states.pop(k, None)
             wanted.pop(k, None)
             modules.pop(k, None)
+            tried.discard(k)
             parked.pop(k, None)
             layers.pop(k, None)
             wholes.pop(k, None)
