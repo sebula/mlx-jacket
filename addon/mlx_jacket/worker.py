@@ -43,6 +43,9 @@ class State:
 wire.Prev, wire.State = Prev, State
 Prev.__module__ = State.__module__ = "mlx_jacket_wire"
 sys.modules["mlx_jacket_wire"] = wire
+s = importlib.util.spec_from_file_location("mlx_jacket_experts", os.path.join(os.path.dirname(__file__), "experts.py"))
+sys.modules["mlx_jacket_experts"] = experts = importlib.util.module_from_spec(s)
+s.loader.exec_module(experts)
 
 
 def arrays(o, found, deep=True):

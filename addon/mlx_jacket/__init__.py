@@ -25,9 +25,11 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
-from . import wire
+from . import experts, wire
 
 sys.modules["mlx_jacket_wire"] = wire
+sys.modules["mlx_jacket_experts"] = experts
+experts.Experts.__module__ = "mlx_jacket_experts"
 
 
 class Prev:
@@ -918,6 +920,18 @@ def place(model, layers=None):
         return count, total
     finally:
         _card.wire.trim()
+
+
+def stream(model, share=0.5, layers=None):
+    """For a mixture-of-experts model that is larger than the memory: keep this share of each layer's experts there, on the
+    card and on the Mac, and read the others from the model's files on the disk as they are needed (experts.py). To load
+    such a model without reading all of it: ``mlx_lm.load(path, lazy=True)`` with ``MLX_CARD_LAYERS=0``, then this.
+    ``layers``: how many go to the card at most; by default as many as fit, whatever that variable says.
+    Returns how many layers do it now."""
+    recall(model)
+    done = experts.stream(model, share, _files)
+    place(model, sys.maxsize if layers is None else layers)
+    return done
 
 
 _load, _update = nn.Module.load_weights, nn.Module.update
