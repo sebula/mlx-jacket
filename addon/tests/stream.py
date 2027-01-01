@@ -32,7 +32,7 @@ def go(m):
     return mx.concatenate(out, 1)
 def f(bits, share, layers):
     def g():
-        a = go(kinds[bits]); m = load(bits); n = stream(m, share)
+        a = go(kinds[bits]); m = load(bits); n = stream(m, share, 0)
         if layers: place(m, layers)
         b = go(m)
         if layers: assert sum(map(on_card, m.layers)) == min(layers, 5), [on_card(l) for l in m.layers]
@@ -45,8 +45,8 @@ check("a few of the experts only", f(4, 0.13, 3))
 def g():
     m = kinds[4]; return stream(m, 0.5) == 0
 def g():
-    a = go(kinds[4]); m = load(4); n = stream(m, 0.5); assert n == 5 and all(map(on_card, m.layers)), [on_card(l) for l in m.layers]
-    k = load(4); stream(k, 0.5, 2); return near(a, go(m)) and sum(map(on_card, k.layers)) == 2 and near(a, go(k))
+    a = go(kinds[4]); m = load(4); n = stream(m, 0.5); assert n == 0 and all(map(on_card, m.layers)), [on_card(l) for l in m.layers]
+    k = load(4); n = stream(k, 0.5, 2); return n == 3 and near(a, go(m)) and sum(map(on_card, k.layers)) == 2 and near(a, go(k))
 check("stream gives the card its layers", g)
 check("a model that isn't from a file stays as it is", g)
 print("all right" if not wrong else f"{wrong} wrong"); sys.exit(bool(wrong))

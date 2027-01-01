@@ -923,14 +923,17 @@ def place(model, layers=None):
 
 
 def stream(model, share=0.5, layers=None):
-    """For a mixture-of-experts model that is larger than the memory: keep this share of each layer's experts there, on the
-    card and on the Mac, and read the others from the model's files on the disk as they are needed (experts.py). To load
+    """For a mixture-of-experts model that is larger than the memory: the card gets whole layers,
+    as many as fit, and the Mac keeps this share of the experts of each of the others and reads the rest from the model's files
+    on the disk as they are needed (experts.py). On a card without room for one whole layer, its layers do that too. To load
     such a model without reading all of it: ``mlx_lm.load(path, lazy=True)`` with ``MLX_CARD_LAYERS=0``, then this.
     ``layers``: how many go to the card at most; by default as many as fit, whatever that variable says.
-    Returns how many layers do it now."""
-    recall(model)
+    Returns how many layers read from the disk now."""
+    layers = sys.maxsize if layers is None else layers
+    there = place(model, layers)[0]
     done = experts.stream(model, share, _files)
-    place(model, sys.maxsize if layers is None else layers)
+    if done and not there:
+        place(model, layers)
     return done
 
 
