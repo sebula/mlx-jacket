@@ -8,6 +8,7 @@ import enum
 import importlib
 import marshal
 import pickle
+import sys
 import types
 import weakref
 
@@ -24,6 +25,7 @@ _have = {}  # the card's side: key -> class or function
 _compiled = {}  # of those, functions compiled there: id -> key (they stay in _have)
 _world = {"__name__": "__main__", "__builtins__": __builtins__}  # and the names their code sees
 _last = 0
+methods = False  # while methods that a program put on someone else's class are sent: see reduce
 
 
 def _key(o):
@@ -72,6 +74,10 @@ def reduce(o):
         return property, (o.fget, o.fset, o.fdel, o.__doc__)
     if isinstance(o, (staticmethod, classmethod)):
         return type(o), (o.__func__,)
+    if methods and isinstance(o, types.FunctionType) and not _is_ours(o) and not _named(o):
+        cells = [_cell(o, n, c) for n, c in zip(o.__code__.co_freevars, o.__closure__ or ())]
+        made = _key(o), marshal.dumps(o.__code__), o.__name__, len(cells), o.__module__
+        return function, made, ({}, cells, o.__defaults__, o.__kwdefaults__, o.__qualname__, {}), None, None, function_filled
     if isinstance(o, types.FunctionType) and _is_ours(o) and vars(o).get("_jacket_compiled"):
         return compiled, (_key(o), o.__wrapped__, o._jacket_compiled == "shapeless")
     if isinstance(o, types.FunctionType) and _is_ours(o):
@@ -90,6 +96,14 @@ def reduce(o):
     return NotImplemented
 
 
+def _named(f):
+    """Whether its module and name lead to it, which is how pickle sends a function."""
+    o = sys.modules.get(f.__module__)
+    for n in f.__qualname__.split("."):
+        o = getattr(o, n, None)
+    return o is f
+
+
 def _cell(f, name, cell):
     try:
         return (cell.cell_contents,)
@@ -97,21 +111,23 @@ def _cell(f, name, cell):
         return ()
 
 
-def function(key, code, name, cells):
+def function(key, code, name, cells, module="__main__"):
+    """``module``: where it is from, if that isn't the script. That module is loaded here, and its names are what the code sees."""
     if key not in _have:
-        _have[key] = types.FunctionType(marshal.loads(code), _world, name, None, tuple(types.CellType() for _ in range(cells)))
+        world = _world if module == "__main__" else vars(importlib.import_module(module))
+        _have[key] = types.FunctionType(marshal.loads(code), world, name, None, tuple(types.CellType() for _ in range(cells)))
         _have[key].__dict__["_jacket_key"] = key
+        _have[key].__module__ = module
     return _have[key]
 
 
 def function_filled(f, state):
     names, cells, f.__defaults__, f.__kwdefaults__, f.__qualname__, extra = state
-    _world.update(names)
+    _world.update(names)  # the script's only
     for c, v in zip(f.__closure__ or (), cells):
         if v:
             c.cell_contents = v[0]
     f.__dict__.update(extra)
-    f.__module__ = "__main__"
 
 
 def proxy(d):

@@ -17,6 +17,7 @@ import socket
 import subprocess
 import sys
 import threading
+import types
 import warnings
 import weakref
 
@@ -42,7 +43,7 @@ class State:
 wire.Prev, wire.State = Prev, State
 Prev.__module__ = State.__module__ = "mlx_jacket_wire"
 
-VERSION = "0.1.0"
+VERSION = "0.1.1"
 RUNTIME = "/Library/Application Support/Jacket/runtime"  # a link that Jacket makes
 _here = os.path.dirname(os.path.abspath(__file__))
 _lock = threading.RLock()
@@ -98,6 +99,7 @@ class _Card:
         self.ended = False
         self.layers, self.whole = {}, []  # weak references, those of layers by key
         self.drop = []  # what the Mac's side no longer has
+        self.told, self.given = set(), set()  # classes that _tell looked at, and what it sent
         atexit.register(self.close)
 
     def close(self):
@@ -254,16 +256,29 @@ def _look(used):
         _state_back(late[k], near, names)
 
 
+def _weak(v):
+    """Weak references, also in a list or the like: what they lead to is the Mac's, so they stay here."""
+    return isinstance(v, weakref.ReferenceType) or isinstance(v, (list, tuple, set, dict)) and \
+        any(map(_weak, v.values() if isinstance(v, dict) else v))
+
+
+def _only_weak(d):
+    return {k: v for k, v in d.items() if _weak(v)}
+
+
 def _later(o, used):
     """The object's parts are known after the next trip only."""
     for x in used.values():
-        far = x.__dict__["_jacket"]
+        far, weak = x.__dict__["_jacket"], _only_weak(x.__dict__)
         x.__dict__.clear()
+        x.__dict__.update(weak)
         x.__dict__["_jacket"] = dict(key=far["key"], far=set(), got={}, names=set(), late=True, want=far.get("want", set()))
 
 
 def _made(cls, key):
-    o = cls.__new__(cls)
+    o = cls._jacket_class.__new__(cls._jacket_class)
+    o.__class__ = cls
+    o.__dict__.clear()
     _card.owned(o, key)
     o.__dict__["_jacket"] = dict(key=key, far=set(), got={}, names=set(), late=True)
     return o
@@ -367,25 +382,63 @@ def _state_class(cls):
                 _flush()
             super(_states[cls], self).__setattr__(name, value)
 
+        # type(cache)(...) and type(cache).__new__(...) in a program: a new one is the Mac's, of the original class
+        made = type(type(cls).__name__, (type(cls),), {"__call__": lambda _, *a, **k: cls(*a, **k)})
+
+        def __new__(_, *args, **kwargs):
+            return cls.__new__(cls, *args, **kwargs)
+
         own = _cache_methods(cls) if cls.__module__ == "mlx_lm.models.cache" and cls.__name__ != "CacheList" else {}
-        _states[cls] = type(cls.__name__, (cls,), dict(
-            own, __getattr__=__getattr__, __setattr__=__setattr__, __reduce_ex__=__reduce_ex__, __module__=cls.__module__,
+        _states[cls] = made(cls.__name__, (cls,), dict(
+            own, __new__=__new__, __getattr__=__getattr__, __setattr__=__setattr__, __reduce_ex__=__reduce_ex__, __module__=cls.__module__,
             __qualname__=cls.__qualname__, _jacket_class=cls))
     return _states[cls]
+
+
+def _others(cls):
+    """(class, name, method) of what a program put on a cache's class from a module of its own."""
+    found = []
+    for c in cls.__mro__:
+        for k, v in list(vars(c).items()):
+            for f in (v.fget, v.fset) if isinstance(v, property) else (getattr(v, "__func__", v),):
+                n = f.__module__ if isinstance(f, types.FunctionType) else None
+                if n not in (None, "__main__", c.__module__) and n.split(".")[0] not in ("mlx", "mlx_jacket") and n in sys.modules:
+                    found.append((c, k, v))
+                    break
+    return found
+
+
+def _tell(cls):
+    """The card's program has the class as its maker wrote it. It needs the methods that a program changed, too."""
+    if cls in _card.told:
+        return
+    _card.told.add(cls)
+    for m in _others(cls):
+        if m[:2] not in _card.given:
+            _card.given.add(m[:2])
+            wire.own.methods = True
+            try:
+                _card("also", [m])
+            except Exception as e:  # it does without
+                warnings.warn(f"[mlx_jacket] {cls.__name__}.{m[1]} is the original on the card. {e}")
+            finally:
+                wire.own.methods = False
 
 
 def _send_state(o, used):
     d = o.__dict__
     far = d.get("_jacket")
     if far is None:
-        s = State(_card.key(o), type(o), dict(d), [])
+        _tell(type(o))
+        attrs = {k: v for k, v in d.items() if not _weak(v)}
+        s = State(_card.key(o), type(o), attrs, [])
         wire.pack(s)  # not for the card if this fails: nothing is changed yet
         o.__class__ = _state_class(type(o))
-        far = d["_jacket"] = dict(key=s.key, far=set(), got={}, names=set(d))
+        far = d["_jacket"] = dict(key=s.key, far=set(), got={}, names=set(attrs))
     elif far.get("late"):
         s = State(far["key"], o._jacket_class, {}, [], far.get("want", ()))
     else:
-        attrs = {k: v for k, v in d.items() if k != "_jacket" and not _same(v, far["got"].get(k))}
+        attrs = {k: v for k, v in d.items() if k != "_jacket" and not _same(v, far["got"].get(k)) and not _weak(v)}
         s = State(far["key"], o._jacket_class, attrs, [k for k in far["names"] if k not in d and k not in far["far"]], far.get("want", ()))
     used[far["key"]] = o
     return s
@@ -393,8 +446,9 @@ def _send_state(o, used):
 
 def _state_back(o, near, names):
     d = o.__dict__
-    far = d["_jacket"]
+    far, weak = d["_jacket"], _only_weak(d)
     d.clear()
+    d.update(weak)
     d.update(near)
     d["_jacket"] = far
     far.update(far=set(names), got={}, names=set(near) | set(names), late=False)
@@ -794,9 +848,43 @@ def _layers(module):
     return sorted(found, key=lambda x: -x[1])
 
 
+def _ready():
+    """What the card has now. Starts its program if need be."""
+    global _card
+    if _card is None or _card.ended:
+        _card = _Card(_card.keys if _card else 0)  # new keys: what the old one had isn't taken for what this one has
+    gc.collect()  # a model that nobody has any more still has its layers there until Python looks for such things
+    return _card("info")
+
+
+def _room(info):
+    r = os.environ.get("MLX_CARD_RESERVE")
+    return info["free_memory"] - (float(r) * 2**30 if r else min(max(info["total_memory"] / 5, 2**30), 2 * 2**30))
+
+
+def room():
+    """Bytes of a model's layers that the card can take now; 0 without a card. For programs that check first whether a
+    model fits in the Mac's memory."""
+    if os.environ.get("MLX_CARD_LAYERS") == "0":
+        return 0
+    with _lock:
+        try:
+            return max(0, int(_room(_ready())))
+        except (RuntimeError, OSError):
+            return 0
+
+
+def run_there(f):
+    """Run a function without arguments in the card's program as well: for a program that changes, in modules of others, how
+    layers work. It is sent by its name, and its module is loaded there."""
+    with _lock:
+        _ready()
+        _card("run_here", f)
+
+
 def place(model, layers=None):
     """Give the card as many of the model's layers as fit. Returns how many it has and how many there are."""
-    global _card, _placed
+    global _placed
     if layers is None and (e := os.environ.get("MLX_CARD_LAYERS")):
         layers = int(e)
     recall(model)
@@ -806,15 +894,11 @@ def place(model, layers=None):
     if layers == 0 or not total:
         return 0, total
     try:
-        if _card is None or _card.ended:
-            _card = _Card(_card.keys if _card else 0)  # new keys: what the old one had isn't taken for what this one has
-        gc.collect()  # a model that nobody has any more still has its layers there until Python looks for such things
-        info = _card("info")
+        info = _ready()
     except (RuntimeError, OSError) as e:
         warnings.warn(f"[mlx_jacket] No NVIDIA card, the model stays on the Mac's GPU. {_why(e)}")
         return 0, total
-    r = os.environ.get("MLX_CARD_RESERVE")
-    room = info["free_memory"] - (float(r) * 2**30 if r else min(max(info["total_memory"] / 5, 2**30), 2 * 2**30))
+    room = _room(info)
     count, files = 0, {}
     try:
         for l, _ in lists:

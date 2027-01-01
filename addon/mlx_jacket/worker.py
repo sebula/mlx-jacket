@@ -9,9 +9,13 @@ import socket
 import sys
 import time
 import traceback
+import weakref
 
 import mlx.core as mx
 import numpy as np
+
+# Model code asks this before it takes a kernel written for Metal, often when it is loaded. This program works on the card.
+mx.metal.is_available = lambda: False
 
 s = importlib.util.spec_from_file_location("mlx_jacket_wire", os.path.join(os.path.dirname(__file__), "wire.py"))
 wire = importlib.util.module_from_spec(s)
@@ -62,8 +66,17 @@ before = None  # what the last call took
 wanted = {}  # key of a state -> names of parts that the Mac has asked for
 
 
+def weak(v):
+    """Whether it is, or has, a reference that doesn't keep its object: that means something only here."""
+    if isinstance(v, (list, tuple, set, dict)):
+        return any(map(weak, v.values() if isinstance(v, dict) else v))
+    return isinstance(v, weakref.ReferenceType)
+
+
 def stays(key, name, v):
     """Whether this part of a state stays here: arrays do, but for small ones that the Mac has asked for before."""
+    if weak(v):
+        return True
     many = isinstance(v, (list, tuple)) and any(isinstance(a, mx.array) for a in v) and all(a is None or isinstance(a, mx.array) for a in v)
     if not many and not isinstance(v, mx.array):
         return False
@@ -335,6 +348,14 @@ def serve(w):
     def nbytes(key):
         return states[key].nbytes
 
+    def run_here(f):
+        f()
+
+    def also(methods):
+        """(class, name, method): what a program put on a cache's class on the Mac."""
+        for cls, name, m in methods:
+            setattr(cls, name, m)
+
     def put(key, module):
         global clock
         mx.eval(module.parameters())
@@ -371,7 +392,7 @@ def serve(w):
             layers.pop(k, None)
             wholes.pop(k, None)
 
-    do = dict(run=run, whole=whole, info=info, fetch=fetch, ops=ops, new=new, nbytes=nbytes, look=lambda keys: look({k: states[k] for k in keys if k in states}), put=put, take=take, drop=drop, before=lambda: before, times=lambda: list(times), peak=lambda: mx.get_peak_memory())
+    do = dict(run=run, whole=whole, info=info, fetch=fetch, ops=ops, new=new, also=also, run_here=run_here, nbytes=nbytes, look=lambda keys: look({k: states[k] for k in keys if k in states}), put=put, take=take, drop=drop, before=lambda: before, times=lambda: list(times), peak=lambda: mx.get_peak_memory())
     while True:
         try:
             what, args = w.recv()
