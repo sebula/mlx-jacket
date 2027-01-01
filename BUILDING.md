@@ -19,6 +19,8 @@ Only for work on the add-on itself; to use it, `pip install` is enough ([README.
   Test: `card/conv32.py [SEED]`. More than 512 multiplications (many groups): cuDNN's, and `apply.py`'s split for dilated ones it has none for
 - An error on the card (a bad address in a kernel): CUDA takes no more work from the process, and never says "done". MLX's worker thread asks the card
   while it waits longer than 0.1 s and lets go of all that waits, with the error. Test: `card/failure.py` (each case a process of its own).
+- Waiting for the card: each batch of work has a CUDA event, and MLX's worker thread asks for it instead of being called back (`apply.py`, `worker.cpp`); a program that waits looks for 3 ms before it
+  sleeps. On a full card the retry first waits for the worker thread, which gives back what finished work held.
 - `card/place.py` (`mlx.nn.place`): the layer split. Loading a model's weights fills the card first; what doesn't fit stays on the Mac's GPU.
   `MLX_CARD_LAYERS` limits the layers on the card (0: none), `MLX_CARD_RESERVE` is the GB kept free there for the work itself
 - `card/jit_kernels.h`: how run-time kernels start fast; `ready.py PACKAGE OUT` makes the ready-made ones for RTX 30, 40 and 50 (no card needed), `pack.sh` puts them in

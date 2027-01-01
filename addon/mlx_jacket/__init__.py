@@ -958,14 +958,29 @@ def place(model, layers=None):
         warnings.warn(f"[mlx_jacket] No NVIDIA card, the model stays on the Mac's GPU. {_why(e)}")
         return 0, total
     room = _room(info)
-    count, files, stay = 0, {}, 0
+    files, stay = {}, 0
+    runs, size = [[]], {}  # the layers there, in rows: each row is a trip, every time the model runs
+    count = lambda: sum(map(len, runs))
+
+    def better(n, left):
+        """The card is full and a layer of n bytes comes next: a shorter row before gives its place to the one that goes on."""
+        nonlocal room
+        row = min(runs, key=len)
+        if not 0 < len(row) < len(runs[-1]) or left < len(row) or n > room + sum(size[id(m)] for m in row):
+            return False
+        for m in row:
+            _back(m)
+            room += size[id(m)]
+        runs.remove(row)
+        return True
+
     seen = collections.Counter(id(m) for m in model.modules())
     try:
         for l, _ in lists:
-            for m in l:
-                n = sum(a.nbytes for _, a in tree_flatten(m.parameters()))
-                if n > room or (layers is not None and count >= layers):
-                    return count, total
+            for i, m in enumerate(l):
+                n = size[id(m)] = sum(a.nbytes for _, a in tree_flatten(m.parameters()))
+                if (n > room or (layers is not None and count() >= layers)) and not better(n, len(l) - i):
+                    return count(), total
                 try:
                     here = collections.Counter(id(c) for c in m.modules())
                     _put(m, files, {i for i, n_here in here.items() if seen[i] > n_here})
@@ -973,14 +988,18 @@ def place(model, layers=None):
                     if not stay:
                         warnings.warn(f"[mlx_jacket] {type(m).__name__} stays on the Mac's GPU. {e}")
                     stay += 1
-                    if stay > 3 and not count:  # they are all like that
-                        return count, total
+                    if stay > 3 and not count():  # they are all like that
+                        return 0, total
+                    if runs[-1]:
+                        runs.append([])
                     continue
                 mx.clear_cache()
                 room -= n
-                count += 1
+                runs[-1].append(m)
+            if runs[-1]:
+                runs.append([])
         _together(model, room, files)
-        return count, total
+        return count(), total
     finally:
         _card.wire.trim()
 

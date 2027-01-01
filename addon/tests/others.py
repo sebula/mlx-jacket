@@ -144,4 +144,13 @@ check("a model that looks at its layers after loading, one of them with somethin
 def f():
     a = room(); os.environ["MLX_CARD_LAYERS"] = "0"; b = room(); del os.environ["MLX_CARD_LAYERS"]; return a > 2**28 and b == 0
 check("how much fits", f)
+def f():
+    import threading
+    m = model(); a, _ = go(m); where = lambda: [int(on_card(l)) for l in m.layers]; ok = []
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        for at, n, want in ((1, 2, [1, 0, 1, 0, 0]), (1, 3, [0, 0, 1, 1, 1]), (1, 4, [1, 0, 1, 1, 1]), (2, 3, [1, 1, 0, 1, 0]), (3, 4, [1, 1, 1, 0, 1])):
+            m.layers[at].lock = threading.Lock(); done = place(m, n)[0]; b, _ = go(m); ok.append((where(), done, near(a, b)) == (want, sum(want), True)); recall(m); del m.layers[at].lock
+    return all(ok) and near(a, go(m)[0])
+check("a layer that stays in the middle: the longer row of layers goes on, the shorter one makes room", f)
 print("all right" if not wrong else f"{wrong} wrong"); sys.exit(bool(wrong))

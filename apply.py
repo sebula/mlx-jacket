@@ -226,15 +226,19 @@ sub(c / "allocator.cpp", "      void* data = cuda_malloc_async(size, device, str
       try {
         data = cuda_malloc_async(size, device, stream);
       } catch (const std::runtime_error&) {
+        // What finished work held is given back by the worker thread, a moment after the work
         cudaDeviceSynchronize();
+        Worker::settle();
         clear_cache();
+        cudaDeviceSynchronize();
         data = cuda_malloc_async(size, device, stream);
       }
       buf = new""")
-sub(c / "utils.cpp", '#include "mlx/backend/cuda/utils.h"\n', '#include "mlx/backend/cuda/utils.h"\n#include "mlx/backend/cuda/allocator.h"\n')
+sub(c / "utils.cpp", '#include "mlx/backend/cuda/utils.h"\n', '#include "mlx/backend/cuda/utils.h"\n#include "mlx/backend/cuda/allocator.h"\n#include "mlx/backend/cuda/worker.h"\n')
 sub(c / "utils.cpp", "  CHECK_CUDA_ERROR(cudaGraphInstantiate(&handle_, graph, nullptr, nullptr, 0));", """  auto err = cudaGraphInstantiate(&handle_, graph, nullptr, nullptr, 0);
   if (err == cudaErrorMemoryAllocation) {
     cudaDeviceSynchronize();
+    cu::Worker::settle();
     cu::allocator().clear_cache();
     err = cudaGraphInstantiate(&handle_, graph, nullptr, nullptr, 0);
   }
@@ -252,7 +256,7 @@ sub(c / "cudnn_utils.cpp", """    RETURN_IF_ERROR(populate_cuda_graph(
           handle_, variant_pack, workspace_ptr, *cached_cuda_graph_));
     }
 """)
-sub(c / "allocator.cpp", '#include "mlx/backend/cuda/allocator.h"\n', '#include "mlx/backend/cuda/allocator.h"\n#include "mlx/card.h"\n#include <cstdlib>\n#include <unordered_map>\n')
+sub(c / "allocator.cpp", '#include "mlx/backend/cuda/allocator.h"\n', '#include "mlx/backend/cuda/allocator.h"\n#include "mlx/backend/cuda/worker.h"\n#include "mlx/card.h"\n#include <cstdlib>\n#include <unordered_map>\n')
 sub(c / "allocator.cpp", "  cu::allocator().move_to_unified_memory(cbuf);\n  return cbuf.data;", "  return cbuf.device == -1 ? cbuf.data : cu::host_copy(cbuf, nullptr);")
 sub(c / "allocator.cpp", "  if (!buf) {\n    return;\n  }\n  if (buf->size == 0) {", "  if (!buf) {\n    return;\n  }\n  drop_host_copy(buf);\n  if (buf->size == 0) {")
 sub(c / "utils.h", "inline T* gpu_ptr(array& arr) {\n", "inline T* gpu_ptr(array& arr) {\n  if (arr.buffer().ptr() && !arr.buffer().is_card()) {\n    throw std::runtime_error(\"[cuda] An array in the Mac GPU's memory.\");\n  }\n")
@@ -356,6 +360,17 @@ sub(et, """  check_error();
   cast<metal::EventImpl>().wait(value());
   check_error();
 """, """  if (!failed()) {
+    // The card's work: looked at for a while first, as waking up takes up to some ms
+    if (on_card(stream_.device)) {
+      using namespace std::chrono;
+      auto start = steady_clock::now();
+      for (auto t = start; !is_signaled() && t - start < milliseconds(100);
+           t = steady_clock::now()) {
+        if (t - start > milliseconds(3)) {
+          std::this_thread::sleep_for(microseconds(50));
+        }
+      }
+    }
     cast<metal::EventImpl>().wait(value());
   }
   auto* failure = card() ? card()->untold_failure() : nullptr;
@@ -918,41 +933,158 @@ void check_cuda_error(const char* name, cudaError_t err) {
     tell();
 """)
 sub(cuda / "utils.cpp", "  if (err != CUDA_SUCCESS) {\n    const char* err_str", "  if (err != CUDA_SUCCESS) {\n    tell();\n    const char* err_str")
-wo = cuda / "worker.cpp"
-sub(wo, '#include "mlx/backend/cuda/device.h"\n', '#include "mlx/backend/cuda/device.h"\n#include "mlx/backend/cuda/utils.h"\n\n#include <chrono>\n')
-sub(wo, "    w->signaled_batch_++;\n", "    if (w->signaled_batch_ < w->committed_batch_) { // not already let go\n      w->signaled_batch_++;\n    }\n")
-sub(wo, "    worker_tasks_[++committed_batch_] = std::move(pending_tasks_);\n  }\n", """    worker_tasks_[++committed_batch_] = std::move(pending_tasks_);
-    pending_tasks_.clear();
-    if (idle_) {
-      cond_.notify_one();
+# Waiting for the card: asleep until its interrupt, 1-4 ms passed between the end of a small piece of work and this program
+# going on. Asking costs 2 us: so first ask at once, then every 50 us, and sleep only when it takes really long.
+ev = cuda / "event.cu"
+sub(ev, """  event_.device.make_current();
+  cudaEventSynchronize(event_);
+""", """  event_.device.make_current();
+  auto start = std::chrono::steady_clock::now();
+  while (cudaEventQuery(event_) == cudaErrorNotReady) {
+    auto waited = std::chrono::steady_clock::now() - start;
+    if (waited > std::chrono::seconds(1)) {
+      cudaEventSynchronize(event_);
+      break;
+    }
+    if (waited > std::chrono::milliseconds(3)) {
+      std::this_thread::sleep_for(std::chrono::microseconds(50));
     }
   }
-  if (!stream) {
-    return;
+""")
+sub(ev, "#include <map>\n", "#include <chrono>\n#include <map>\n#include <thread>\n")
+
+# When work is done: MLX lets CUDA call it back, then wakes its worker thread, which wakes the program. Each of these wakes
+# takes up to some ms on the Mac. Here each batch has its event, and the worker thread asks for it: 2 us a time.
+wo = cuda / "worker.cpp"
+sub(wo, '#include "mlx/backend/cuda/device.h"\n', '#include "mlx/backend/cuda/device.h"\n#include "mlx/backend/cuda/utils.h"\n\n#include <chrono>\n')
+sub(wo, """    : signal_stream_(d),
+      signal_event_(d, cudaEventDisableTiming | cudaEventBlockingSync) {}
+""", "    : device_(d) {}\n")
+sub(wo, """void Worker::signal(void* data) {
+  auto w = static_cast<Worker*>(data);
+  {
+    std::lock_guard lock(w->mtx_);
+    w->signaled_batch_++;
   }
-""")
-sub(wo, """      cond_.wait(lk, [this, current_batch] {
-        return this->signaled_batch_ > current_batch || this->stop_;
-      });
-""", """      auto done = [this, current_batch] {
-        return this->signaled_batch_ > current_batch || this->stop_;
-      };
-      idle_ = true;
-      cond_.wait(lk, [&] { return done() || committed_batch_ > current_batch; });
-      idle_ = false;
-      while (!done()) {
-        if (failure()) {
-          signaled_batch_ = committed_batch_;
-        } else if (!cond_.wait_for(lk, std::chrono::milliseconds(100), done)) {
-          lk.unlock();
-          find_failure();
-          lk.lock();
-        }
+  w->cond_.notify_one();
+}
+
+void Worker::commit(""", "std::atomic<int> Worker::open_{0};\n\n// The worker thread asks for the batch's event itself\nvoid Worker::commit(")
+sub(wo, """  {
+    std::lock_guard lock(mtx_);
+    // Move pending tasks into ready tasks
+    worker_tasks_[++committed_batch_] = std::move(pending_tasks_);
+  }
+  signal_event_.record(stream);
+  signal_event_.wait(signal_stream_);
+  CHECK_CUDA_ERROR(cudaLaunchHostFunc(signal_stream_, signal, this));
+}
+""", """  std::unique_ptr<CudaEvent> event;
+  if (stream) {
+    {
+      std::lock_guard lock(mtx_);
+      if (!free_events_.empty()) {
+        event = std::move(free_events_.back());
+        free_events_.pop_back();
       }
+    }
+    if (!event) {
+      event = std::make_unique<CudaEvent>(device_, cudaEventDisableTiming);
+    }
+    event->record(stream);
+  }
+  {
+    std::lock_guard lock(mtx_);
+    open_++;
+    batches_.push_back({std::move(pending_tasks_), std::move(event)});
+    pending_tasks_.clear();
+  }
+  cond_.notify_one();
+}
+
+// Until the batch's work is done, or the card has failed: false when the worker was stopped
+bool Worker::wait(const CudaEvent* event) {
+  using namespace std::chrono;
+  auto start = steady_clock::now(), asked = start;
+  while (!failure() && !(event && event->completed())) {
+    auto now = steady_clock::now();
+    if (now - asked > milliseconds(100)) {
+      find_failure();
+      asked = now;
+    }
+    if (now - start > milliseconds(3)) {
+      std::this_thread::sleep_for(
+          microseconds(now - start > milliseconds(200) ? 500 : 50));
+      std::lock_guard lock(mtx_);
+      if (stop_) {
+        return false;
+      }
+    }
+  }
+  return true;
+}
 """)
-sub(cuda / "worker.h", "  // Inform worker thread to run current batches after kernels in |stream|\n  // finish running.\n",
+i0, i1 = "void Worker::thread_fn() {\n", "} // namespace mlx::core::cu"
+t = wo.read_text(); old = t[t.index(i0):t.index(i1)]
+body = i0 + """  while (true) {
+    Batch batch;
+    {
+      std::unique_lock<std::mutex> lk(mtx_);
+      cond_.wait(lk, [this] { return stop_ || !batches_.empty(); });
+      if (stop_) {
+        return;
+      }
+      batch = std::move(batches_.front());
+      batches_.pop_front();
+    }
+    if (!wait(batch.event.get())) {
+      return;
+    }
+    if (batch.event) {
+      std::lock_guard lock(mtx_);
+      free_events_.push_back(std::move(batch.event));
+    }
+    // Each task is let go before the next one, all before the next wait
+    for (auto& t : batch.tasks) {
+      auto task = std::move(t);
+      task();
+    }
+    open_--;
+  }
+}
+
+// Until all workers have run what they can; the card's work must be done
+void Worker::settle() {
+  for (int i = 0; open_ > 0 && i < 20000; i++) { // one that was stopped never does
+    std::this_thread::sleep_for(std::chrono::microseconds(50));
+  }
+}
+
+"""
+if old != body:
+    assert "worker_tasks_.upper_bound(current_batch)" in old
+    wo.write_text(t.replace(old, body)); print("changed", wo)
+wh = cuda / "worker.h"
+sub(wh, "  // Inform worker thread to run current batches after kernels in |stream|\n  // finish running.\n",
     "  // Inform worker thread to run current batches after kernels in |stream|\n  // finish running. Without a stream: when the card has failed.\n")
-sub(cuda / "worker.h", "  bool stop_{false};\n", "  bool stop_{false};\n  bool idle_{false}; // the thread waits for a batch, not for the card\n")
+sub(wh, " private:\n  static void signal(void*);\n\n  void thread_fn();\n", "  static void settle();\n\n private:\n  static std::atomic<int> open_; // batches of all workers that aren't through\n  bool wait(const CudaEvent* event);\n  void thread_fn();\n")
+sub(wh, """  uint64_t committed_batch_{0};
+  uint64_t signaled_batch_{0};
+
+  // Cuda stream and event for signaling kernel completion.
+  CudaStream signal_stream_;
+  CudaEvent signal_event_;
+
+""", "  Device& device_;\n")
+sub(wh, "  // |worker_tasks_| when end_batch() is called.\n", "  // |batches_| when commit() is called.\n")
+sub(wh, "  std::map<uint64_t, Tasks> worker_tasks_;\n", """  struct Batch {
+    Tasks tasks;
+    std::unique_ptr<CudaEvent> event; // recorded after the batch's work
+  };
+  std::deque<Batch> batches_;
+  std::vector<std::unique_ptr<CudaEvent>> free_events_;
+""")
+sub(wh, "#include <condition_variable>\n", "#include <atomic>\n#include <condition_variable>\n#include <deque>\n")
 dv = cuda / "device.cpp"
 sub(dv, "    // Clear pending CUDA error first.\n    cudaGetLastError();\n", "    // Clear pending CUDA error first.\n    cudaGetLastError();\n    if (find_failure()) { // what waits for this work is let go\n      worker_->commit(nullptr);\n    }\n")
 sub(dv, "  try {\n    commit_impl();\n", "  try {\n    if (auto* f = failure()) {\n      throw std::runtime_error(*f);\n    }\n    commit_impl();\n")
@@ -1245,7 +1377,7 @@ sub(jm, """inline bool version_lower_equal(Device& device, int major, int minor)
 """)
 sub(jm, "bool compiler_supports_device_sass(Device& device) {", "bool compiler_supports_device_sass(int cc_major, int cc_minor) {")
 sub(jm, "return version_lower_equal(device, ", "return version_lower_equal(cc_major, cc_minor, ", 4)
-sub(jm, """    CHECK_NVRTC_ERROR(nvrtcGetPTX(prog, ptx.data()));
+if "mlx_make_ready_kernel" not in jm.read_text(): sub(jm, """    CHECK_NVRTC_ERROR(nvrtcGetPTX(prog, ptx.data()));
   }
 }
 
