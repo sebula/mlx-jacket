@@ -532,19 +532,48 @@ def _several(out):
 def _taken_alone(args, kwargs, outs):
     """Whether a call takes all of ``outs`` and nobody else has them: only the loop's variables, the call and ``_last``.
     None: it takes something else. Arrays are never in a variable here, that would count."""
-    counts = []
+    counts, parts, boxes = [], [], {}  # first all counts: what _on_the_way looks at is a holder too, before Python 3.13
     for j in range(len(outs)):
         k = next((k for k in range(len(args)) if args[k] is outs[j]), None)
         if k is not None:
-            counts.append((sys.getrefcount(args[k]), _held[bool(kwargs)]))
+            counts.append((sys.getrefcount(args[k]), _held[bool(kwargs)], j))
         elif (k := next((k for k in kwargs if kwargs[k] is outs[j]), None)) is not None:
-            counts.append((sys.getrefcount(kwargs[k]), _held[2]))
+            counts.append((sys.getrefcount(kwargs[k]), _held[2], j))
+        elif (k := _carrier(args, kwargs, outs[j])) is not None:
+            # in a tuple or the like, as the rest of a result is passed on: nobody else may have the part, nor the tuple
+            parts.append((sys.getrefcount(outs[j]), j))
+            boxes[k] = (sys.getrefcount(args[k]), _held[bool(kwargs)]) if isinstance(k, int) else (sys.getrefcount(kwargs[k]), _held[2])
         else:
             return None
-    return all(n <= most or most and n <= most + _on_the_way(outs, j) for j, (n, most) in enumerate(counts))
+    if any(n > _inside and n > _inside + _on_the_way(outs, j, 0) for n, j in parts):
+        return False
+    for k, (n, most) in boxes.items():  # _last doesn't have it: one less than an array
+        if not most or n > most - 1 + _on_the_way([args[k] if isinstance(k, int) else kwargs[k]], 0):
+            return False
+    return all(n <= most or most and n <= most + _on_the_way(outs, j) for n, most, j in counts)
 
 
-def _on_the_way(outs, j):
+_inside = sys.getrefcount([mx.zeros(1)][0]) + 2  # an array in _last, in the tuple it is passed on in, and looked at
+
+
+def _carrier(args, kwargs, a):
+    """Which argument is a list, tuple or dict with ``a`` in it."""
+    return next((k for k, v in (*enumerate(args), *kwargs.items()) if isinstance(v, (list, tuple, dict)) and
+                 any(x is a for x in (v.values() if isinstance(v, dict) else v))), None)
+
+
+def _pendings(args):
+    """The results in a call's arguments that haven't come to the Mac."""
+    for a in args:
+        if isinstance(a, _Pending):
+            yield a
+        elif isinstance(a, (list, tuple)):
+            yield from _pendings(a)
+        elif type(a) is dict:
+            yield from _pendings(a.values())
+
+
+def _on_the_way(outs, j, loop=1):
     """How many functions between the model's loop and the layer have it as an argument. That ends when they return."""
     n, f = 0, sys._getframe(1)
     while f:
@@ -558,7 +587,7 @@ def _on_the_way(outs, j):
                 v = there.get(k, ())
                 n += sum(1 for u in (v if isinstance(v, tuple) else list(v)) if (u if isinstance(v, tuple) else v[u]) is outs[j])
         f = f.f_back
-    return max(0, n - 1)  # the loop's own variable is in _held
+    return max(0, n - loop)  # the loop's own variable is in _held
 
 
 def _no_grad(x, out):
@@ -597,7 +626,7 @@ def _layer_class(cls):
                     # a long prompt: its scores are big and mostly not looked at. Made here they are computed only if they are
                     return cls.__call__(self, *args, **kwargs)
                 at = None if args else next((k for k, a in kwargs.items() if isinstance(a, (mx.array, _Pending))), None)
-                follows = _pending is not None and any(isinstance(a, _Pending) and a._result is _pending for a in (*args, *kwargs.values()))
+                follows = _pending is not None and any(a._result is _pending for a in _pendings((*args, *kwargs.values())))
                 if _queue and not follows:
                     _pending._get()
                 args = tuple(a._get() if isinstance(a, _Pending) and a._result is not _pending else a for a in args)

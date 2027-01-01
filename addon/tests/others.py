@@ -77,6 +77,32 @@ def f():
         mx.eval(m.parameters()); a = m(q); mx.eval(a); place(m, 3); assert on_card(m.layers[0]) and near(a, m(q)), n
     return True
 check("a program's own version of a library's model, in a folder it adds", f)
+class Parts(llama.TransformerBlock):
+    def __call__(self, x, late=None, cache=None):
+        if late is not None: x = x + late[0] * late[1]
+        r = self.self_attn(self.input_layernorm(x), None, cache); return x + r, self.mlp(self.post_attention_layernorm(x)), mx.sigmoid(r)
+def f():
+    def run(m, keep, named=True):
+        kept, out = [], []
+        for step in range(4):
+            x, late = m.model.embed_tokens(q[:, step:step + 3]), None
+            for l in m.layers:
+                o = l(x, late=late) if named else l(x, late); x, late = o[0], o[1:]; mx.async_eval(x, *late)
+                if keep: kept.append(late[0] if keep == 1 else late)
+            o = None; out.append(x + late[0] * late[1]); mx.eval(out)
+        return [*out, *(mx.array(v + 0) for k in kept for v in (k if isinstance(k, tuple) else [k]))]
+    trips = []; real = mlx_jacket._run; ok = True
+    def counted(): trips.append(len(mlx_jacket._queue)); return real()
+    for keep in (0, 1, 2):
+        for named in (True, False):
+            m = model()
+            for l in m.layers: l.__class__ = Parts
+            a = run(m, keep, named); place(m, 4); mlx_jacket._run = counted; trips.clear()
+            try: b = run(m, keep, named)
+            finally: mlx_jacket._run = real
+            right = len(a) == len(b) and all(near(x, y) for x, y in zip(a, b)); print("     keeps", keep, "trips:", trips, "" if right else "NOT RIGHT"); ok &= right and (keep > 0 or trips[-1] == 4)
+    return ok
+check("layers that give the rest of their result on in a tuple go in one trip", f)
 def f():
     import mlx.nn as nn
     m = model(); one = nn.Linear(128, 128); mx.eval(one.parameters())
