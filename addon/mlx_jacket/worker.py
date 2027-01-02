@@ -273,7 +273,7 @@ def run(calls, keep, ops=()):
     coming.clear()
     trip[:] = dict.fromkeys(k for c in calls for k in wholes.get(c[0], [c[0]]))
     look_ahead()
-    out, used, between = None, {}, []
+    out, used, between, news = None, {}, [], []
 
     def real(o):
         if isinstance(o, Prev):
@@ -310,6 +310,7 @@ def run(calls, keep, ops=()):
         before = out
         ready(layer)
         args, kwargs = real(args), real(kwargs)
+        boxes = [(b, b.copy()) for b in wire.boxes([*args, *kwargs.values()], [])]
         first = {} if metal or layer in tried else {k: copy.deepcopy(o) for k, o in used.items()}
         while True:
             try:
@@ -324,6 +325,7 @@ def run(calls, keep, ops=()):
             except RuntimeError as e:  # a layer that looks at its numbers itself. Once more only if it changed nothing
                 if not full(e) or used or not make_room(layer):
                     raise
+        news += [(i, j, *new) for j, b in enumerate(boxes) if (new := wire.changed(*b))]
         if size(out) > LONG:  # one by one: what a layer needs for itself is free for the next
             evaluate(out, arrays(used, []), now=layer)
         elif i < len(calls) - 1:
@@ -332,8 +334,8 @@ def run(calls, keep, ops=()):
             between.append(out)
     times.append([time.perf_counter() - t0, 0])
     also = arrays([out, before, between], []), arrays(used, [])
-    args = kwargs = None
-    return (out, look(used), between), also
+    args = kwargs = boxes = None
+    return (out, look(used), between, news), also
 
 
 def fast_versions():
@@ -425,6 +427,12 @@ def serve(w):
             if not hasattr(modules[k].__class__, "_eager"):
                 eager(modules[k], k)
 
+    def modes(changed):
+        """Training or not, for every module of a layer."""
+        for key, modes in changed:
+            for m, mode in zip(modules[key].modules(), modes, strict=True):
+                m._training = mode
+
     def drop(keys):
         for k in keys:
             states.pop(k, None)
@@ -435,7 +443,7 @@ def serve(w):
             layers.pop(k, None)
             wholes.pop(k, None)
 
-    do = dict(run=run, whole=whole, info=info, fetch=fetch, ops=ops, new=new, also=also, run_here=run_here, nbytes=nbytes, look=lambda keys: look({k: states[k] for k in keys if k in states}), put=put, paths=paths, take=take, drop=drop, before=lambda: before, times=lambda: list(times), peak=lambda: mx.get_peak_memory())
+    do = dict(run=run, whole=whole, info=info, fetch=fetch, ops=ops, new=new, also=also, run_here=run_here, nbytes=nbytes, look=lambda keys: look({k: states[k] for k in keys if k in states}), put=put, paths=paths, take=take, drop=drop, modes=modes, before=lambda: before, times=lambda: list(times), peak=lambda: mx.get_peak_memory())
     while True:
         try:
             what, args = w.recv()

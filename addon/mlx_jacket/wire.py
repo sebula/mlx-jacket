@@ -109,6 +109,35 @@ class _Unpickler(pickle.Unpickler):
         return getattr(sys.modules[p[1]], p[2])
 
 
+def boxes(o, found):
+    """The lists and dicts in a call's arguments, in the same order on both sides: a model may put something into them."""
+    for v in o.values() if isinstance(o, dict) else o:
+        if type(v) in (list, dict):
+            found.append(v)
+        if type(v) in (list, dict, tuple):
+            boxes(v, found)
+    return found
+
+
+def changed(box, was):
+    """What is new in it since ``was``, a copy; None: nothing."""
+    if len(box) != len(was) or type(box) is dict and box.keys() != was.keys():
+        return box, True
+    new = {k: v for k, v in (box.items() if type(box) is dict else enumerate(box)) if v is not was[k]}
+    return (new, False) if new else None
+
+
+def change(box, new, all):
+    if all and type(box) is dict:
+        box.clear()
+        box.update(new)
+    elif all:
+        box[:] = new
+    else:
+        for k, v in new.items():
+            box[k] = v
+
+
 def pack(o):
     """(bytes, arrays): fails here, before anything is sent, for what can't be sent."""
     arrays, f = [], io.BytesIO()
@@ -120,6 +149,7 @@ class Wire:
     def __init__(self, sock):
         self.sock = sock
         self.out = self.into = None
+        self.carried = 0  # bytes of arrays, both ways
 
     def send(self, packed, also=(), evaluate=mx.eval, note=lambda: None):
         """``also``: arrays to compute in the same go. ``note``: asked after that, for the other side's ``note``."""
@@ -136,6 +166,7 @@ class Wire:
         for i in order:
             spec[i] = _dtype(arrays[i].dtype), arrays[i].shape, at
             at += arrays[i].nbytes
+        self.carried += at
         if at and (self.out is None or self.out.size < at):
             if self.out:
                 self.out.close()
@@ -173,6 +204,7 @@ class Wire:
             else:
                 a = mx.zeros(shape, t)
             arrays.append(a)
+            self.carried += k
         if self.into and self.into.size > 1 << 26:  # read, and it would stay as long as this program has it open
             self.into.close()
             self.into = None

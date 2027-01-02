@@ -193,4 +193,49 @@ check("two arrays, one of them kept by somebody", f)
 def f():
     q = Pair(); a, b = nx, ny; g = lambda: [q.blocks[1](x=(h := q.blocks[0](x=nx, y=ny, i=0))[1], y=ny, i=1), h[0]]; w = g(); mx.eval(w); place(q, 4); g(); g(); v = g(); return near(v[0][0], w[0][0]) and near(v[0][1], w[0][1]) and near(v[1] + 0, w[1])
 check("two arrays, only one of them taken", f)
+class Drop(nn.Module):
+    def __init__(self): super().__init__(); self.a = nn.Linear(64, 64); self.drop = nn.Dropout(0.5)
+    def __call__(self, x): return x + self.drop(self.a(x))
+class Drops(nn.Module):
+    def __init__(self): super().__init__(); mx.random.seed(3); self.layers = [Drop() for _ in range(4)]; self.norm = nn.LayerNorm(64)
+    def __call__(self, x):
+        for l in self.layers: x = l(x)
+        return self.norm(x)
+def f(n):
+    def g():
+        q = Drops(); q.eval(); a = q(nx); mx.eval(a); q.train(); place(q, n); b = q(nx); mx.eval(b); q.eval(); c = q(nx); mx.eval(c); q.train(); d = q(nx); mx.eval(d)
+        q.layers[0].drop.eval(); [l.eval() for l in q.layers]; e = q(nx); mx.eval(e); return near(c, a) and near(e, a) and not near(b, a) and not near(d, a)
+    return g
+check("eval and train after the layers are on the card", f(2)); check("eval and train, the whole model on the card", f(99))
+class Tables(nn.Module):
+    def __init__(self, n): super().__init__(); self.a = nn.Linear(64, 64); self.n = n
+    def __call__(self, x, old=None): return x + self.a(x), (mx.broadcast_to(x[:, :1, :1], (1, self.n, 64)) + 0 if old is None else old[0] + 1, None)
+class Carries(nn.Module):
+    def __init__(self, n): super().__init__(); mx.random.seed(3); self.layers = [Tables(n) for _ in range(4)]
+    def __call__(self, x, old):
+        for i, l in enumerate(self.layers): x, old[i] = l(x, old[i])
+        return x, old
+def f(n, layers, stays):
+    def g():
+        q = Carries(n); w = [None] * 4; a = [q(nx, w)[0] for _ in range(9)]; mx.eval(a, [o[0] for o in w]); v = [None] * 4; e = os.environ.pop("MLX_CARD_LAYERS", "0")
+        try: place(q, layers)
+        finally: os.environ["MLX_CARD_LAYERS"] = e
+        b = [q(nx, v)[0] for _ in range(9)]; there = sum(map(on_card, q.layers)); assert there == (4 if stays else 0), there
+        return all(map(near, b, a)) and near(v[3][0], w[3][0])
+    return g
+check("layers that give big tables each time: back to the Mac", f(100000, None, False)); check("small tables: they stay", f(4, None, True)); check("big tables, but told to stay", f(100000, 99, True))
+class Fills(nn.Module):
+    def __init__(self): super().__init__(); mx.random.seed(3); self.layers = [Fill() for _ in range(4)]
+    def __call__(self, x, old, seen):
+        for i, l in enumerate(self.layers): x = l(x, old, i); seen.setdefault("x", []).append(x)
+        return x
+class Fill(nn.Module):
+    def __init__(self): super().__init__(); self.a = nn.Linear(64, 64)
+    def __call__(self, x, old, i): old[i] = x if old[i] is None else old[i] + x; return x + self.a(old[i])
+def f(layers):
+    def g():
+        q = Fills(); run = lambda: (lambda w, s: ([q(nx, w, s) for _ in range(3)], w, s))([None] * 4, {}); a = run(); mx.eval(a); place(q, layers); b = run(); mx.eval(b)
+        return all(map(near, a[0] + a[1] + a[2]["x"], b[0] + b[1] + b[2]["x"])) and len(b[2]["x"]) == 12
+    return g
+check("lists and dicts that the model fills, half on the card", f(2)); check("lists and dicts that the model fills, all on the card", f(99))
 print(f"add-on: {bad} wrong"); sys.exit(bad)

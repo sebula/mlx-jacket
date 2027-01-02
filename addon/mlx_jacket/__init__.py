@@ -19,6 +19,7 @@ import socket
 import subprocess
 import sys
 import threading
+import time
 import types
 import warnings
 import weakref
@@ -481,14 +482,14 @@ def _run():
     del asked
     _pending = None
     calls, used = [c[0] for c in _queue], {}
-    for _, u, _, _ in _queue:
-        used.update(u)
-    first = _queue[0][2]
+    for c in _queue:
+        used.update(c[1])
+    first, boxes = _queue[0][2], [c[4] for c in _queue]
     _queue.clear()
     ops, more = _taken()
     used.update(more)
     try:
-        out, back, between = _card("run", calls, [i for i, _ in kept], ops)
+        out, back, between, news = _card("run", calls, [i for i, _ in kept], ops)
         less = _card.wire.note  # layers that come back
     except BaseException:
         _look(used)
@@ -497,11 +498,21 @@ def _run():
         p._value, p._layer["next"], p._layer["alone"] = v, False, False
     for k, (near, names) in back.items():
         _state_back(used[k], near, names)
+    for i, j, *new in news:
+        wire.change(boxes[i][j], *new)
     if less:
         _less(less)
     if _several(out):
         return type(out)(_no_grad(first, a) for a in out)
     return _no_grad(first, out) if isinstance(out, mx.array) else out
+
+
+def _lighter(module):
+    """It gives tables with every result that can't stay on the card, and most of its time goes into carrying them: the Mac's
+    GPU is faster with it, if it has the room."""
+    there = [m.__dict__["_jacket"] for m in module.modules() if on_card(m) and "whole" not in m.__dict__["_jacket"]]
+    if mx.get_active_memory() + 2 * sum(j["bytes"] for j in there) < mx.device_info(mx.Device(mx.gpu))["max_recommended_working_set_size"]:
+        _less([j["key"] for j in there])
 
 
 def _less(keys):
@@ -608,6 +619,7 @@ def _no_grad(x, out):
 
 _classes = {}
 LONG = 1 << 19  # numbers in a result
+CABLE = 7e8  # bytes a second to the card and back, all copies included: measured with 16 to 200 MB a call
 
 
 def _layer_class(cls):
@@ -636,13 +648,15 @@ def _layer_class(cls):
                 _last = None
                 used = {}
                 try:
-                    _queue.append(((me["key"], _out(args, used), _out(kwargs, used)), used, None if _queue else args[0] if args else kwargs.get(at), None))
+                    _queue.append(((me["key"], _out(args, used), _out(kwargs, used)), used, None if _queue else args[0] if args else kwargs.get(at), None, wire.boxes([*args, *kwargs.values()], [])))
                     if me["next"]:
                         _pending = _Result(me)
-                        _queue[-1] = _queue[-1][:3] + (weakref.ref(_pending),)
+                        _queue[-1] = _queue[-1][:3] + (weakref.ref(_pending), _queue[-1][4])
                         kind = me.get("gives")
                         return kind[0](_Pending(_pending, i) for i in range(kind[1])) if kind else _Pending(_pending, None)
+                    t, carried = time.perf_counter(), _card.wire.carried
                     out = _run()
+                    t, carried = time.perf_counter() - t, _card.wire.carried - carried
                 except BaseException:
                     _queue.clear()
                     _pending = None
@@ -654,6 +668,11 @@ def _layer_class(cls):
                         _last, me["gives"] = (me, tuple(out)), (type(out), len(out))
                 elif isinstance(out, mx.array) and isinstance(x, mx.array) and x.size:
                     me["each"] = out.size / x.size
+                if me.get("auto") and not isinstance(out, mx.array) and not _several(out):
+                    me["heavy"] = me.get("heavy", 0) + 1 if carried / CABLE > t / 2 else 0
+                    if me["heavy"] > 2:
+                        me["heavy"] = 0
+                        _lighter(self)
                 return out
 
         _classes[cls] = type(cls.__name__, (cls,), dict(
@@ -771,15 +790,16 @@ def _tell_paths():
         _card("paths", list(new.items()))  # a package before what is in it
 
 
-def _put(module, files, others=()):
+def _put(module, files, others=(), auto=False):
     """``others``: ids of modules that layers share. They keep what they have, a layer that stays needs it."""
     _tell_paths()
+    n = sum(v.nbytes for _, _, v in _leaves(module))
     _card("put", key := _card.key(module), module)
     _unread([v for _, _, v in _leaves(module)], files)
     for m, k, _ in list(_leaves(module)):
         if id(m) not in others:
             del m[k]
-    object.__setattr__(module, "_jacket", dict(key=key, card=_card, next=False, alone=True))
+    object.__setattr__(module, "_jacket", dict(key=key, card=_card, next=False, alone=True, bytes=n, auto=auto))
     module.__class__ = _layer_class(type(module))
     _card.layers[key] = weakref.ref(module)
 
@@ -823,7 +843,7 @@ def _children(module):
     return found
 
 
-def _together(model, room, files):
+def _together(model, room, files, auto=False):
     """Every layer is on the card. The model is one call there if the rest fits too: word table, norms, scores. The Mac keeps
     its own of those, for long prompts."""
     rest = [v for _, _, v in _leaves(model)]
@@ -847,7 +867,7 @@ def _together(model, room, files):
             parts = [(x, _parts(x)) for x in [m, *(x for x in inside if not on_card(x) or "whole" in x.__dict__["_jacket"])]]
             key = _card.key(m)
             _card("whole", key, m, [x.__dict__["_jacket"]["key"] for x in inside if on_card(x) and "whole" not in x.__dict__["_jacket"]])
-            object.__setattr__(m, "_jacket", dict(key=key, card=_card, next=False, alone=False, whole=parts, each=1e5))
+            object.__setattr__(m, "_jacket", dict(key=key, card=_card, next=False, alone=False, whole=parts, each=1e5, auto=auto))
             m.__class__ = _layer_class(type(m))
             _card.whole.append(weakref.ref(m))
         _unread(rest, files)
@@ -983,7 +1003,7 @@ def place(model, layers=None):
                     return count(), total
                 try:
                     here = collections.Counter(id(c) for c in m.modules())
-                    _put(m, files, {i for i, n_here in here.items() if seen[i] > n_here})
+                    _put(m, files, {i for i, n_here in here.items() if seen[i] > n_here}, layers is None)
                 except Exception as e:  # such a layer can't be sent, one with an open file for example: it stays
                     if not stay:
                         warnings.warn(f"[mlx_jacket] {type(m).__name__} stays on the Mac's GPU. {e}")
@@ -998,7 +1018,7 @@ def place(model, layers=None):
                 runs[-1].append(m)
             if runs[-1]:
                 runs.append([])
-        _together(model, room, files)
+        _together(model, room, files, layers is None)
         return count(), total
     finally:
         _card.wire.trim()
@@ -1091,6 +1111,33 @@ def _update_weights(self, parameters, *args, **kwargs):
 
 
 nn.Module.update = _update_weights
+
+
+_train = nn.Module.train
+
+
+def _modes(module):
+    return [m.training for m in module.modules()]
+
+
+def _train_there(self, mode=True):
+    """``train`` and ``eval``, for the layers on the card too: dropout, for one, asks for it at every call."""
+    out = _train(self, mode)
+    with _lock:
+        if _card is not None and not _card.ended:
+            there = [m for r in [*_card.layers.values(), *_card.whole] if (m := r()) is not None and on_card(m)]
+            new = [(m, _modes(m)) for m in there]
+            new = [(m, modes) for m, modes in new if m.__dict__["_jacket"].get("modes") != modes]
+            if new:
+                if _queue:
+                    _pending._get()  # these were called before the change
+                _card("modes", [(m.__dict__["_jacket"]["key"], modes) for m, modes in new])
+                for m, modes in new:
+                    m.__dict__["_jacket"]["modes"] = modes
+    return out
+
+
+nn.Module.train = _train_there
 
 
 def _wait(model):
