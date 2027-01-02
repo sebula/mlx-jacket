@@ -1,5 +1,7 @@
 """A real model from a GGUF file (Qwen3 in Q8_0, Gemma 3 in Q4_0) as the official mlx-lm's model, with its tokenizer"""
 import heapq, re
+import os
+from mlx_lm import load as lm_load
 import mlx.core as mx, mlx.nn as nn
 from mlx.utils import tree_flatten
 from mlx_lm.models import qwen3, gemma3_text
@@ -31,6 +33,8 @@ class Bpe:
     def encode(s, text): return s.t.encode(text).ids
     def decode(s, ids): return s.t.decode(ids, skip_special_tokens=False)
 def load(path):
+    if os.path.isdir(path):  # a model folder, as mlx-lm has it
+        m, tok = lm_load(path); return m, tok, lambda q: tok.apply_chat_template([dict(role="user", content=q)], add_generation_prompt=True, enable_thinking=False, tokenize=False), list(tok.eos_token_ids)
     w, d = mx.load(path, return_metadata=True); arch = d["general.architecture"]
     g = lambda k: (v.item() if isinstance(v := d[f"{arch}.{k}"], mx.array) else v)
     a = dict(model_type=arch, hidden_size=g("embedding_length"), num_hidden_layers=g("block_count"), intermediate_size=g("feed_forward_length"), num_attention_heads=g("attention.head_count"),
