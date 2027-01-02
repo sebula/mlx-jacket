@@ -48,7 +48,7 @@ class State:
 wire.Prev, wire.State = Prev, State
 Prev.__module__ = State.__module__ = "mlx_jacket_wire"
 
-VERSION = "0.1.2"
+VERSION = "0.1.3"
 RUNTIME = "/Library/Application Support/Jacket/runtime"  # a link that Jacket makes
 _here = os.path.dirname(os.path.abspath(__file__))
 _lock = threading.RLock()
