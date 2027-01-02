@@ -36,6 +36,22 @@ model stays on the Mac's GPU and a warning says so.
 
 At the first use of a model some of the card's kernels are compiled; they are kept in `~/Library/Caches/mlx-jacket`.
 
+## Models larger than your memory
+
+Mixture-of-experts models use only a few of their experts for each word. `stream()` keeps a share of them in memory and reads the others from the disk when they're needed. The card
+gets as many whole layers as fit. The model has to be in safetensors files; a fast disk matters.
+
+```python
+import os
+os.environ["MLX_CARD_LAYERS"] = "0"  # nothing goes to the card before stream()
+import mlx_jacket
+from mlx_lm import load, generate
+
+model, tokenizer = load("mlx-community/Qwen3-Next-80B-A3B-Instruct-4bit", lazy=True)
+mlx_jacket.stream(model, 0.5)  # half of the experts stay in memory
+print(generate(model, tokenizer, "Hello"))
+```
+
 ## Settings
 
 | Variable | |
