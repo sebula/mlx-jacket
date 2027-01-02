@@ -24,6 +24,7 @@ License-Expression: MIT AND BSD-3-Clause AND Apache-2.0 WITH LLVM-exception
 {"".join(f"License-File: {f}{chr(10)}" for f in licenses)}Project-URL: Jacket, https://getjacket.app
 Requires-Python: =={py[0]}.{py[1:]}.*
 Requires-Dist: mlx>=0.33,<0.34
+Requires-Dist: numpy
 Description-Content-Type: text/markdown
 
 {readme}""",
